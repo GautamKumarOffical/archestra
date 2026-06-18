@@ -39,7 +39,8 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
           "Stream the raw bytes of a skill sandbox artifact. Inline for " +
           "known-safe raster images; download for everything else.",
         tags: ["Skills"],
-        params: z.object({ artifactId: z.string().uuid() }),
+        // a row UUID, or an `fd_` ref for a hand-dropped (disk-only) file.
+        params: z.object({ artifactId: z.string().min(1) }),
         // no `response` schema: this endpoint streams raw bytes, not JSON,
         // so the zod type-provider would reject the Buffer payload. The
         // global error handler still formats 4xx/5xx as JSON.
@@ -67,15 +68,15 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
       if (!resolved) {
         throw new ApiError(404, "Artifact not found");
       }
-      const { file: artifact, data } = resolved;
+      const { data } = resolved;
 
-      const inlineSafe = isInlineSafeImageMime(artifact.mimeType);
-      const filename = safeFilenameFromPath(artifact.filename);
+      const inlineSafe = isInlineSafeImageMime(resolved.mimeType);
+      const filename = safeFilenameFromPath(resolved.filename);
       const disposition = inlineSafe
         ? `inline; filename="${filename}"`
         : `attachment; filename="${filename}"`;
       const contentType = inlineSafe
-        ? artifact.mimeType
+        ? resolved.mimeType
         : "application/octet-stream";
 
       reply
@@ -99,7 +100,8 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
             "Delete a persistent file. Allowed for the file's author, or " +
             "anyone with access to the project owning the file.",
           tags: ["Skills"],
-          params: z.object({ artifactId: z.string().uuid() }),
+          // a row UUID, or an `fd_` ref for a hand-dropped (disk-only) file.
+          params: z.object({ artifactId: z.string().min(1) }),
           response: constructResponseSchema(z.object({ ok: z.literal(true) })),
         },
       },

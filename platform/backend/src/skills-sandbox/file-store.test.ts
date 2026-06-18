@@ -1,3 +1,8 @@
+import * as fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach } from "vitest";
+import config from "@/config";
 import { ProjectModel } from "@/models";
 import ConversationModel from "@/models/conversation";
 import { FileNameExistsError } from "@/models/file";
@@ -268,7 +273,7 @@ describe("fileStore.get access", () => {
       organizationId: org.id,
       userId: user.id,
     });
-    expect(seen?.file.id).toBe(file.id);
+    expect(seen?.id).toBe(file.id);
     expect(seen?.data.toString()).toBe("abc");
 
     const stranger = await makeUser({ email: "stranger@test.com" });
@@ -313,7 +318,7 @@ describe("fileStore.get access", () => {
       organizationId: org.id,
       userId: member.id,
     });
-    expect(seen?.file.id).toBe(file.id);
+    expect(seen?.id).toBe(file.id);
 
     const otherOrg = await makeOrganization();
     const outsider = await makeUser({ email: "cross-org@test.com" });
@@ -358,7 +363,7 @@ describe("fileStore.get access", () => {
       organizationId: org.id,
       userId: owner.id,
     });
-    expect(seenByOwner?.file.id).toBe(file.id);
+    expect(seenByOwner?.id).toBe(file.id);
   });
 });
 
@@ -532,5 +537,153 @@ describe("fileStore.resolveMyFileSource", () => {
         scope: { projectId: project.id },
       }),
     ).toEqual({ error: "outside_project" });
+  });
+});
+
+describe("fileStore disk overlay (filesystem provider)", () => {
+  let root: string;
+  let savedProvider: typeof config.fileStorage.provider;
+  let savedRoot: string;
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "fstore-overlay-"));
+    savedProvider = config.fileStorage.provider;
+    savedRoot = config.fileStorage.filesystemRoot;
+    config.fileStorage.provider = "filesystem";
+    config.fileStorage.filesystemRoot = root;
+  });
+  afterEach(async () => {
+    config.fileStorage.provider = savedProvider;
+    config.fileStorage.filesystemRoot = savedRoot;
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  async function drop(folder: string, name: string, content: string) {
+    const dir = path.join(root, folder);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, name), content);
+  }
+
+  test("search surfaces a hand-dropped personal file and dedups written ones", async ({
+    makeUser,
+    makeOrganization,
+  }) => {
+    const org = await makeOrganization();
+    const user = await makeUser();
+    await seed({
+      organizationId: org.id,
+      userId: user.id,
+      filename: "written.txt",
+    });
+    await drop(user.email, "dropped.txt", "hello");
+
+    const items = await fileStore.search({
+      organizationId: org.id,
+      userId: user.id,
+      scope: { kind: "personal" },
+    });
+    const byName = new Map(items.map((i) => [i.filename, i]));
+    expect(byName.get("written.txt")?.id).not.toBeNull();
+    const dropped = byName.get("dropped.txt");
+    expect(dropped?.id).toBeNull();
+    expect(dropped?.downloadRef.startsWith("fd_")).toBe(true);
+    // the written file (row + disk) is listed once, not doubled by the overlay
+    expect(items.filter((i) => i.filename === "written.txt")).toHaveLength(1);
+  });
+
+  test("get/delete a disk-only file by ref, gated by folder access", async ({
+    makeUser,
+    makeOrganization,
+  }) => {
+    const org = await makeOrganization();
+    const user = await makeUser();
+    await drop(user.email, "dropped.txt", "payload");
+    const [item] = await fileStore.search({
+      organizationId: org.id,
+      userId: user.id,
+      scope: { kind: "personal" },
+    });
+    const ref = item.downloadRef;
+
+    const got = await fileStore.get({
+      ref,
+      organizationId: org.id,
+      userId: user.id,
+    });
+    expect(got?.id).toBeNull();
+    expect(got?.data.toString()).toBe("payload");
+
+    const stranger = await makeUser({ email: "overlay-stranger@test.com" });
+    expect(
+      await fileStore.get({ ref, organizationId: org.id, userId: stranger.id }),
+    ).toBeNull();
+    expect(
+      await fileStore.delete({
+        ref,
+        organizationId: org.id,
+        userId: stranger.id,
+      }),
+    ).toBe(false);
+
+    expect(
+      await fileStore.delete({ ref, organizationId: org.id, userId: user.id }),
+    ).toBe(true);
+    const after = await fileStore.search({
+      organizationId: org.id,
+      userId: user.id,
+      scope: { kind: "personal" },
+    });
+    expect(after.find((i) => i.filename === "dropped.txt")).toBeUndefined();
+  });
+
+  test("a disk-only file in a project folder follows project access", async ({
+    makeUser,
+    makeOrganization,
+  }) => {
+    const org = await makeOrganization();
+    const owner = await makeUser();
+    const project = await ProjectModel.create({
+      organizationId: org.id,
+      userId: owner.id,
+      name: "DiskProj",
+      description: null,
+    });
+    await projectService.setShare({
+      id: project.id,
+      organizationId: org.id,
+      userId: owner.id,
+      visibility: "organization",
+      teamIds: [],
+    });
+    await drop("DiskProj", "shared.txt", "data");
+
+    const member = await makeUser({ email: "overlay-member@test.com" });
+    const items = await fileStore.search({
+      organizationId: org.id,
+      userId: member.id,
+      scope: {
+        kind: "project",
+        projectId: project.id,
+        projectName: project.name,
+      },
+    });
+    const found = items.find((i) => i.filename === "shared.txt");
+    expect(found?.downloadRef.startsWith("fd_")).toBe(true);
+    const got = await fileStore.get({
+      ref: found?.downloadRef ?? "",
+      organizationId: org.id,
+      userId: member.id,
+    });
+    expect(got?.data.toString()).toBe("data");
+
+    const otherOrg = await makeOrganization();
+    const outsider = await makeUser({ email: "overlay-outsider@test.com" });
+    expect(
+      await fileStore.get({
+        ref: found?.downloadRef ?? "",
+        organizationId: otherOrg.id,
+        userId: outsider.id,
+      }),
+    ).toBeNull();
   });
 });

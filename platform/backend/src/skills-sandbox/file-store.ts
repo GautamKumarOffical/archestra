@@ -11,16 +11,26 @@ import type {
   SandboxArtifactRow,
   SandboxFileListItem,
 } from "@/types";
+import { safeSegment } from "./file-path";
 import {
   FileBytesMissingError,
   FilePathConflictError,
   getFileBytesStorage,
 } from "./file-storage";
+import { mimeFromExtension, resolveArtifactMime } from "./mime-sniff";
 
 /** Which files a `search` lists — a single owner folder. */
 type FileSearchScope =
   | { kind: "personal" }
   | { kind: "project"; projectId: string; projectName: string | null };
+
+/** A file resolved for read: bytes + display metadata. `id` is null for disk-only. */
+type ResolvedFile = {
+  id: string | null;
+  filename: string;
+  mimeType: string;
+  data: Buffer;
+};
 
 type ResolvedMyFile = { data: Buffer; mimeType: string; originalName: string };
 type MyFileResolutionError = {
@@ -30,9 +40,10 @@ type MyFileResolutionError = {
 /**
  * The single entry point for persistent "My Files" access: `put`/`get`/`delete`
  * for bytes, `search` for an owner folder (personal or project), and `list` for a
- * conversation. Byte I/O goes through the `FileBytesStorage` seam; rows go through
- * `FileModel`. Consumers (search_files, My Files, the artifact routes, the chat
- * Files panel, upload) call this — never `FileModel` directly.
+ * conversation. Under the filesystem provider, `search`/`get`/`delete` also cover
+ * files dropped into the folder by hand (no DB row), addressed by an `fd_` ref
+ * with folder-derived access. Byte I/O goes through the `FileBytesStorage` seam;
+ * rows go through `FileModel`. Consumers call this — never `FileModel` directly.
  */
 class FileStore {
   /**
@@ -90,19 +101,41 @@ class FileStore {
   }
 
   /**
-   * Fetch a file the caller may access plus its bytes. Returns null for
-   * "not found" AND "not yours" alike (so 404s can't probe ids); throws
-   * {@link FileBytesMissingError} when the row exists but its bytes are gone.
+   * Fetch a file the caller may access plus its bytes. `ref` is a UUID (a row) or
+   * an `fd_` disk ref (a hand-dropped file, access derived from its folder).
+   * Returns null for "not found" AND "not yours" alike (so 404s can't probe);
+   * throws {@link FileBytesMissingError} when the bytes are gone.
    */
   async get(params: {
     ref: string;
     organizationId: string;
     userId: string;
-  }): Promise<{ file: PersistedFile; data: Buffer } | null> {
+  }): Promise<ResolvedFile | null> {
+    const disk = parseDiskRef(params.ref);
+    if (disk) {
+      if (!(await this.canAccessFolder({ folder: disk.folder, ...params }))) {
+        return null;
+      }
+      const data = await getFileBytesStorage().getByPath(disk.relPath);
+      return {
+        id: null,
+        filename: disk.filename,
+        mimeType: resolveArtifactMime({
+          buffer: data,
+          claimed: mimeFromExtension(disk.filename),
+        }),
+        data,
+      };
+    }
     const file = await this.authorizedFile(params);
     if (!file) return null;
     const data = await getFileBytesStorage().get(file);
-    return { file, data };
+    return {
+      id: file.id,
+      filename: file.filename,
+      mimeType: file.mimeType,
+      data,
+    };
   }
 
   /** Delete a file (row first, then its bytes) the caller may access. */
@@ -111,6 +144,16 @@ class FileStore {
     organizationId: string;
     userId: string;
   }): Promise<boolean> {
+    const disk = parseDiskRef(params.ref);
+    if (disk) {
+      if (!(await this.canAccessFolder({ folder: disk.folder, ...params }))) {
+        return false;
+      }
+      await getFileBytesStorage()
+        .deleteByPath(disk.relPath)
+        .catch(() => {});
+      return true;
+    }
     const file = await this.authorizedFile(params);
     if (!file) return false;
     await FileModel.deleteById(file.id);
@@ -140,7 +183,11 @@ class FileStore {
     );
   }
 
-  /** List one owner folder (personal or project), optionally filtered by name. */
+  /**
+   * List one owner folder (personal or project), optionally filtered by name.
+   * Under the filesystem provider the DB rows are merged with files present on
+   * disk but not in the table (hand-dropped), deduped by object key.
+   */
   async search(params: {
     organizationId: string;
     userId: string;
@@ -159,16 +206,40 @@ class FileStore {
             userId: params.userId,
           });
     const projectName = scope.kind === "project" ? scope.projectName : null;
+    const projectId = scope.kind === "project" ? scope.projectId : null;
     const query = params.query?.toLowerCase() ?? null;
-    return rows
+    const items = rows
       .filter((r) => !query || r.filename.toLowerCase().includes(query))
       .map((r) => toListItem(r, projectName));
+
+    const folder = await this.overlayFolder(scope, params.userId);
+    if (folder) {
+      const known = new Set<string>();
+      for (const r of rows) if (r.objectKey) known.add(r.objectKey);
+      for (const entry of await getFileBytesStorage().listDiskEntries(folder)) {
+        if (known.has(entry.relPath)) continue;
+        const filename = entry.relPath.split("/")[1] ?? entry.relPath;
+        if (query && !filename.toLowerCase().includes(query)) continue;
+        items.push({
+          id: null,
+          downloadRef: encodeDiskRef(entry.relPath),
+          filename,
+          mimeType: mimeFromExtension(filename),
+          sizeBytes: entry.sizeBytes,
+          createdAt: entry.mtime,
+          downloadable: true,
+          projectId,
+          projectName,
+        });
+      }
+    }
+    return items;
   }
 
   /**
    * List the files of one conversation. `authorUserId` set → only that author's
    * files (newest first); omitted → every author's files (oldest first, the chat
-   * Files panel's "generated" section).
+   * Files panel's "generated" section). DB-only: a conversation is a row concept.
    */
   async list(params: {
     organizationId: string;
@@ -189,6 +260,7 @@ class FileStore {
     });
     return meta.map((m) => ({
       id: m.id,
+      downloadRef: m.id,
       filename: m.filename,
       mimeType: m.mimeType,
       sizeBytes: m.sizeBytes,
@@ -202,7 +274,8 @@ class FileStore {
   /**
    * Resolve a `my_file` upload source (by row id, or by `filename` within the
    * chat's flat scope) to its bytes. A duplicated filename is reported as
-   * ambiguous rather than picking one silently.
+   * ambiguous rather than picking one silently. Under the filesystem provider a
+   * hand-dropped file (no row) is matched by filename too.
    */
   async resolveMyFileSource(params: {
     organizationId: string;
@@ -238,27 +311,99 @@ class FileStore {
           userId: params.userId,
         });
     const matches = candidates.filter((f) => f.filename === filename);
-    if (matches.length === 0) return { error: "not_found" };
     if (matches.length > 1) return { error: "ambiguous" };
-
-    const file = await FileModel.findById(matches[0].id);
-    if (!file) return { error: "not_found" };
-    return this.readBytes(file);
+    if (matches.length === 1) {
+      const file = await FileModel.findById(matches[0].id);
+      if (!file) return { error: "not_found" };
+      return this.readBytes(file);
+    }
+    // no row — a hand-dropped file may still satisfy it (filesystem provider).
+    return this.resolveDiskFileByName({
+      userId: params.userId,
+      filename,
+      scope,
+    });
   }
 
   // === internal ===
 
+  /** Owner folder for the disk overlay of a search scope; null when unavailable. */
+  private async overlayFolder(
+    scope: FileSearchScope,
+    userId: string,
+  ): Promise<string | null> {
+    if (config.fileStorage.provider !== "filesystem") return null;
+    if (scope.kind === "project") return scope.projectName;
+    return UserModel.getEmailById(userId);
+  }
+
+  /** Disk-only by filename within the upload scope; not_found when none. */
+  private async resolveDiskFileByName(params: {
+    userId: string;
+    filename: string;
+    scope: { projectId: string } | null;
+  }): Promise<ResolvedMyFile | MyFileResolutionError> {
+    if (config.fileStorage.provider !== "filesystem") {
+      return { error: "not_found" };
+    }
+    const folder = params.scope
+      ? (await ProjectModel.findById(params.scope.projectId))?.name
+      : await UserModel.getEmailById(params.userId);
+    if (!folder) return { error: "not_found" };
+    const entries = await getFileBytesStorage().listDiskEntries(folder);
+    const match = entries.find(
+      (e) => (e.relPath.split("/")[1] ?? "") === params.filename,
+    );
+    if (!match) return { error: "not_found" };
+    try {
+      const data = await getFileBytesStorage().getByPath(match.relPath);
+      return {
+        data,
+        mimeType: resolveArtifactMime({
+          buffer: data,
+          claimed: mimeFromExtension(params.filename),
+        }),
+        originalName: params.filename,
+      };
+    } catch (error) {
+      if (error instanceof FileBytesMissingError)
+        return { error: "missing_bytes" };
+      throw error;
+    }
+  }
+
+  /** Can the caller reach an owner folder? Their own `<email>`, or a project they access. */
+  private async canAccessFolder(params: {
+    folder: string;
+    organizationId: string;
+    userId: string;
+  }): Promise<boolean> {
+    const email = await UserModel.getEmailById(params.userId);
+    if (email && safeFolderName(email) === params.folder) return true;
+    const project = await ProjectModel.findByOrgAndName({
+      organizationId: params.organizationId,
+      name: params.folder,
+    });
+    if (!project) return false;
+    return ProjectShareModel.userCanAccessProject({
+      project,
+      userId: params.userId,
+      organizationId: params.organizationId,
+    });
+  }
+
   /**
-   * Authorize a caller for a file and return its row, else null. Read and delete
-   * share the rule: the author for a personal file, or anyone with access to the
-   * owning project for a project file. (UUID refs only here; the disk-only `fd_`
-   * ref is added with the disk overlay.)
+   * Authorize a caller for a row and return it, else null. Read and delete share
+   * the rule: the author for a personal file, or anyone with access to the owning
+   * project for a project file.
    */
   private async authorizedFile(params: {
     ref: string;
     organizationId: string;
     userId: string;
   }): Promise<PersistedFile | null> {
+    // a non-UUID ref is never a row id (and would error the uuid column query).
+    if (!UUID_RE.test(params.ref)) return null;
     const file = await FileModel.findById(params.ref);
     if (!file || file.organizationId !== params.organizationId) return null;
     if (file.projectId) {
@@ -316,12 +461,17 @@ export const fileStore = new FileStore();
 
 // === internal ===
 
+const DISK_REF_PREFIX = "fd_";
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function toListItem(
   row: SandboxArtifactRow,
   projectName: string | null,
 ): SandboxFileListItem {
   return {
     id: row.id,
+    downloadRef: row.id,
     filename: row.filename,
     mimeType: row.mimeType,
     sizeBytes: row.sizeBytes,
@@ -330,4 +480,48 @@ function toListItem(
     projectId: row.projectId,
     projectName,
   };
+}
+
+/** Opaque download handle for a disk-only file: `fd_` + base64url of its rel path. */
+function encodeDiskRef(relPath: string): string {
+  return DISK_REF_PREFIX + Buffer.from(relPath, "utf8").toString("base64url");
+}
+
+/**
+ * Decode + validate a disk ref into its `<folder>/<filename>` parts (top-level
+ * only, each a safe segment). Returns null for a non-disk ref or anything that
+ * fails validation — callers treat null as "not a disk ref".
+ */
+function parseDiskRef(
+  ref: string,
+): { folder: string; filename: string; relPath: string } | null {
+  if (!ref.startsWith(DISK_REF_PREFIX)) return null;
+  let decoded: string;
+  try {
+    decoded = Buffer.from(
+      ref.slice(DISK_REF_PREFIX.length),
+      "base64url",
+    ).toString("utf8");
+  } catch {
+    return null;
+  }
+  const parts = decoded.split("/");
+  if (parts.length !== 2) return null; // top-level files only
+  try {
+    const folder = safeSegment(parts[0]);
+    const filename = safeSegment(parts[1]);
+    if (folder !== parts[0] || filename !== parts[1]) return null;
+    return { folder, filename, relPath: `${folder}/${filename}` };
+  } catch {
+    return null;
+  }
+}
+
+/** safeSegment that yields null instead of throwing (for email→folder compare). */
+function safeFolderName(name: string): string | null {
+  try {
+    return safeSegment(name);
+  } catch {
+    return null;
+  }
 }

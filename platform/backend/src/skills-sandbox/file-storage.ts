@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { type Dirent, constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import config from "@/config";
@@ -31,7 +31,20 @@ interface FileBytesStorage {
   }): Promise<StoredBlob>;
   get(row: StoredBlobRow): Promise<Buffer>;
   delete(blob: { provider: string; objectKey: string | null }): Promise<void>;
+  /**
+   * Top-level files physically present in an owner folder (the disk overlay).
+   * `db` returns `[]`; `filesystem` reads the directory, skipping subdirs and
+   * symlinks. Used to surface files dropped in by hand (no DB row).
+   */
+  listDiskEntries(folder: string): Promise<DiskEntry[]>;
+  /** Read a disk-only file by relative path. `db` → FileBytesMissingError. */
+  getByPath(relPath: string): Promise<Buffer>;
+  /** Delete a disk-only file by relative path. `db` → no-op. */
+  deleteByPath(relPath: string): Promise<void>;
 }
+
+/** A file discovered on disk with no `files` row behind it. */
+type DiskEntry = { relPath: string; sizeBytes: number; mtime: Date };
 
 export class FileBytesMissingError extends Error {}
 
@@ -80,6 +93,17 @@ class DbFileBytesStorage implements FileBytesStorage {
   async delete(): Promise<void> {
     // db bytes die with the row via the DELETE itself.
   }
+
+  // The db backend has no disk overlay.
+  async listDiskEntries(): Promise<DiskEntry[]> {
+    return [];
+  }
+
+  async getByPath(relPath: string): Promise<Buffer> {
+    throw new FileBytesMissingError(relPath);
+  }
+
+  async deleteByPath(): Promise<void> {}
 }
 
 /**
@@ -169,6 +193,81 @@ export class FilesystemBytesStorage implements FileBytesStorage {
     await fs.rmdir(path.dirname(full)).catch(() => {});
   }
 
+  async listDiskEntries(folder: string): Promise<DiskEntry[]> {
+    const root = this.getRoot();
+    let safeFolder: string;
+    try {
+      safeFolder = safeSegment(folder);
+    } catch {
+      return [];
+    }
+    const dir = resolveWithinRoot(root, safeFolder);
+    try {
+      await this.assertRealWithinRoot(root, dir);
+    } catch {
+      // a symlinked folder escaping the root surfaces nothing, never throws.
+      return [];
+    }
+    let entries: Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    const out: DiskEntry[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue; // skips subdirectories and symlinks
+      let name: string;
+      try {
+        name = safeSegment(entry.name);
+      } catch {
+        continue; // un-addressable name (control chars, etc.)
+      }
+      if (name !== entry.name) continue; // trimmed/normalized — can't round-trip
+      const stat = await fs.lstat(path.join(dir, entry.name));
+      out.push({
+        relPath: `${safeFolder}/${name}`,
+        sizeBytes: stat.size,
+        mtime: stat.mtime,
+      });
+    }
+    return out;
+  }
+
+  async getByPath(relPath: string): Promise<Buffer> {
+    const root = this.getRoot();
+    const full = resolveWithinRoot(root, ...relPath.split("/"));
+    await this.assertRealWithinRoot(root, full);
+    try {
+      const handle = await fs.open(
+        full,
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+      );
+      try {
+        return await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ELOOP") {
+        throw new FileBytesMissingError(relPath);
+      }
+      throw error;
+    }
+  }
+
+  async deleteByPath(relPath: string): Promise<void> {
+    const root = this.getRoot();
+    const full = resolveWithinRoot(root, ...relPath.split("/"));
+    await this.assertRealWithinRoot(root, path.dirname(full));
+    await fs.unlink(full).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    await fs.rmdir(path.dirname(full)).catch(() => {});
+  }
+
   /**
    * Defend against a symlinked owner folder: resolve symlinks in `target` and
    * confirm the real path is still within the real root. A non-existent target
@@ -202,6 +301,10 @@ const router: FileBytesStorage = {
   put: (params) => activeProvider().put(params),
   get: (row) => providerFor(row.storageProvider).get(row),
   delete: (blob) => providerFor(blob.provider).delete(blob),
+  // disk overlay is a property of the active backend, not a stored row.
+  listDiskEntries: (folder) => activeProvider().listDiskEntries(folder),
+  getByPath: (relPath) => activeProvider().getByPath(relPath),
+  deleteByPath: (relPath) => activeProvider().deleteByPath(relPath),
 };
 
 /** Provider for new writes — the configured one. */

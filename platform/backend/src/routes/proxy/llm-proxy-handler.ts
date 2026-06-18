@@ -1004,6 +1004,17 @@ async function handleStreaming<
     `[${providerName}Proxy] Starting streaming request`,
   );
 
+  const upstreamAbort = new AbortController();
+
+  // Cancel the upstream call if the inbound client disconnects (Stop / abort).
+  const onClientClose = () => {
+    if (!streamCompleted && !reply.raw.writableFinished) {
+      upstreamAbort.abort();
+    }
+  };
+
+  reply.raw.on("close", onClientClose);
+
   try {
     // Execute streaming request with tracing — the span covers the full streaming
     // operation (request → all chunks consumed) so we can set response attributes
@@ -1028,7 +1039,11 @@ async function handleStreaming<
       parentContext,
       user: toSpanUserInfo(resolvedUser),
       callback: async (llmSpan) => {
-        const stream = await provider.executeStream(client, request);
+        const stream = await provider.executeStream(
+          client,
+          request,
+          upstreamAbort.signal,
+        );
 
         // Process chunks
         // Per-tool buffer/stream decisions: only "Allow always" tools stream immediately.
@@ -1270,6 +1285,8 @@ async function handleStreaming<
       provider.extractInternalCode.bind(provider),
     );
   } finally {
+    reply.raw.off("close", onClientClose);
+
     // Always record interaction (whether stream completed or was aborted)
     if (!streamCompleted) {
       logger.info(
@@ -1415,85 +1432,106 @@ async function handleNonStreaming<
     `[${providerName}Proxy] Starting non-streaming request`,
   );
 
+  // Cancel the upstream call if the inbound client disconnects (Stop / abort).
+  const upstreamAbort = new AbortController();
+
+  const onClientClose = () => {
+    if (!reply.raw.writableEnded) {
+      upstreamAbort.abort();
+    }
+  };
+  reply.raw.on("close", onClientClose);
+
   // Execute request with tracing
-  const { responseAdapter } = await utils.tracing.startActiveLlmSpan({
-    operationName: provider.spanName,
-    provider: providerName,
-    model: actualModel,
-    stream: false,
-    agent,
-    teams,
-    userTeams,
-    sessionId,
-    executionId,
-    externalAgentId,
-    authMethod,
-    authenticatedApp,
-    source,
-    serverAddress: provider.getBaseUrl(),
-    promptMessages: provider
-      .createRequestAdapter(originalRequest)
-      .getProviderMessages(),
-    parentContext,
-    user: toSpanUserInfo(resolvedUser),
-    callback: async (llmSpan) => {
-      const result = await provider.execute(client, request);
-      const adapter = provider.createResponseAdapter(result);
-
-      // Set response attributes on span per OTEL GenAI semconv
-      const usage = adapter.getUsage();
-      llmSpan.setAttribute(ATTR_GENAI_RESPONSE_MODEL, adapter.getModel());
-      llmSpan.setAttribute(ATTR_GENAI_RESPONSE_ID, adapter.getId());
-      llmSpan.setAttribute(ATTR_GENAI_USAGE_INPUT_TOKENS, usage.inputTokens);
-      llmSpan.setAttribute(ATTR_GENAI_USAGE_OUTPUT_TOKENS, usage.outputTokens);
-      llmSpan.setAttribute(
-        ATTR_GENAI_USAGE_TOTAL_TOKENS,
-        usage.inputTokens + usage.outputTokens,
-      );
-      if (usage.cacheReadTokens) {
-        llmSpan.setAttribute(
-          ATTR_GENAI_USAGE_CACHE_READ_INPUT_TOKENS,
-          usage.cacheReadTokens,
+  const { responseAdapter } = await utils.tracing
+    .startActiveLlmSpan({
+      operationName: provider.spanName,
+      provider: providerName,
+      model: actualModel,
+      stream: false,
+      agent,
+      teams,
+      userTeams,
+      sessionId,
+      executionId,
+      externalAgentId,
+      authMethod,
+      authenticatedApp,
+      source,
+      serverAddress: provider.getBaseUrl(),
+      promptMessages: provider
+        .createRequestAdapter(originalRequest)
+        .getProviderMessages(),
+      parentContext,
+      user: toSpanUserInfo(resolvedUser),
+      callback: async (llmSpan) => {
+        const result = await provider.execute(
+          client,
+          request,
+          upstreamAbort.signal,
         );
-      }
-      if (usage.cacheWriteTokens) {
-        llmSpan.setAttribute(
-          ATTR_GENAI_USAGE_CACHE_CREATION_INPUT_TOKENS,
-          usage.cacheWriteTokens,
-        );
-      }
-      const cost = await utils.costOptimization.calculateCost(
-        actualModel,
-        usage.inputTokens,
-        usage.outputTokens,
-        providerName,
-        {
-          readTokens: usage.cacheReadTokens,
-          writeTokens: usage.cacheWriteTokens,
-          write1hTokens: usage.cacheWrite1hTokens,
-        },
-      );
-      if (cost !== undefined) {
-        llmSpan.setAttribute(ATTR_ARCHESTRA_COST, cost);
-      }
-      llmSpan.setAttribute(
-        ATTR_GENAI_RESPONSE_FINISH_REASONS,
-        adapter.getFinishReasons(),
-      );
+        const adapter = provider.createResponseAdapter(result);
 
-      // Capture completion content
-      if (captureContent) {
-        const text = adapter.getText?.();
-        if (text) {
-          llmSpan.addEvent(EVENT_GENAI_CONTENT_COMPLETION, {
-            [ATTR_GENAI_COMPLETION]: text.slice(0, contentMaxLength),
-          });
+        // Set response attributes on span per OTEL GenAI semconv
+        const usage = adapter.getUsage();
+        llmSpan.setAttribute(ATTR_GENAI_RESPONSE_MODEL, adapter.getModel());
+        llmSpan.setAttribute(ATTR_GENAI_RESPONSE_ID, adapter.getId());
+        llmSpan.setAttribute(ATTR_GENAI_USAGE_INPUT_TOKENS, usage.inputTokens);
+        llmSpan.setAttribute(
+          ATTR_GENAI_USAGE_OUTPUT_TOKENS,
+          usage.outputTokens,
+        );
+        llmSpan.setAttribute(
+          ATTR_GENAI_USAGE_TOTAL_TOKENS,
+          usage.inputTokens + usage.outputTokens,
+        );
+        if (usage.cacheReadTokens) {
+          llmSpan.setAttribute(
+            ATTR_GENAI_USAGE_CACHE_READ_INPUT_TOKENS,
+            usage.cacheReadTokens,
+          );
         }
-      }
+        if (usage.cacheWriteTokens) {
+          llmSpan.setAttribute(
+            ATTR_GENAI_USAGE_CACHE_CREATION_INPUT_TOKENS,
+            usage.cacheWriteTokens,
+          );
+        }
+        const cost = await utils.costOptimization.calculateCost(
+          actualModel,
+          usage.inputTokens,
+          usage.outputTokens,
+          providerName,
+          {
+            readTokens: usage.cacheReadTokens,
+            writeTokens: usage.cacheWriteTokens,
+            write1hTokens: usage.cacheWrite1hTokens,
+          },
+        );
+        if (cost !== undefined) {
+          llmSpan.setAttribute(ATTR_ARCHESTRA_COST, cost);
+        }
+        llmSpan.setAttribute(
+          ATTR_GENAI_RESPONSE_FINISH_REASONS,
+          adapter.getFinishReasons(),
+        );
 
-      return { response: result, responseAdapter: adapter };
-    },
-  });
+        // Capture completion content
+        if (captureContent) {
+          const text = adapter.getText?.();
+          if (text) {
+            llmSpan.addEvent(EVENT_GENAI_CONTENT_COMPLETION, {
+              [ATTR_GENAI_COMPLETION]: text.slice(0, contentMaxLength),
+            });
+          }
+        }
+
+        return { response: result, responseAdapter: adapter };
+      },
+    })
+    .finally(() => {
+      reply.raw.off("close", onClientClose);
+    });
 
   const toolCalls = responseAdapter.getToolCalls();
   logger.debug(

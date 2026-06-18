@@ -3,12 +3,9 @@ import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { z } from "zod";
 import config from "@/config";
 import { projectService } from "@/services/project";
-import {
-  FileBytesMissingError,
-  getFileBytesStorage,
-} from "@/skills-sandbox/file-storage";
+import { FileBytesMissingError } from "@/skills-sandbox/file-storage";
+import { fileStore } from "@/skills-sandbox/file-store";
 import { isInlineSafeImageMime } from "@/skills-sandbox/mime-sniff";
-import { skillSandboxArtifactService } from "@/skills-sandbox/skill-sandbox-artifact-service";
 import {
   ApiError,
   constructResponseSchema,
@@ -50,16 +47,27 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
     },
     async ({ params: { artifactId }, organizationId, user }, reply) => {
       // "wrong owner" and "missing" collapse into the same 404 inside the
-      // service so cross-org probes can't tell them apart. Access: the file's
-      // author, or anyone with access to the project owning the file.
-      const artifact = await skillSandboxArtifactService.getArtifactForUser({
-        artifactId,
-        organizationId,
-        userId: user.id,
-      });
-      if (!artifact) {
+      // store so cross-org probes can't tell them apart. Access: the file's
+      // author, or anyone with access to the project owning the file. Byte
+      // normalization and per-row provider dispatch happen in the store.
+      let resolved: Awaited<ReturnType<typeof fileStore.get>>;
+      try {
+        resolved = await fileStore.get({
+          ref: artifactId,
+          organizationId,
+          userId: user.id,
+        });
+      } catch (error) {
+        if (error instanceof FileBytesMissingError) {
+          // the row exists but its bytes are gone
+          throw new ApiError(404, "Artifact data is no longer available");
+        }
+        throw error;
+      }
+      if (!resolved) {
         throw new ApiError(404, "Artifact not found");
       }
+      const { file: artifact, data } = resolved;
 
       const inlineSafe = isInlineSafeImageMime(artifact.mimeType);
       const filename = safeFilenameFromPath(artifact.filename);
@@ -69,20 +77,6 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
       const contentType = inlineSafe
         ? artifact.mimeType
         : "application/octet-stream";
-
-      // byte normalization (pg Buffer vs PGlite Uint8Array) lives in the
-      // storage adapter, which also resolves rows whose bytes live outside
-      // the data column (storage_provider = 'filesystem').
-      let data: Buffer;
-      try {
-        data = await getFileBytesStorage().get(artifact);
-      } catch (error) {
-        if (error instanceof FileBytesMissingError) {
-          // the row exists but its bytes are gone
-          throw new ApiError(404, "Artifact data is no longer available");
-        }
-        throw error;
-      }
 
       reply
         .header("Content-Type", contentType)
@@ -110,13 +104,11 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
         },
       },
       async ({ params: { artifactId }, organizationId, user }) => {
-        const deleted = await skillSandboxArtifactService.deleteArtifactForUser(
-          {
-            artifactId,
-            organizationId,
-            userId: user.id,
-          },
-        );
+        const deleted = await fileStore.delete({
+          ref: artifactId,
+          organizationId,
+          userId: user.id,
+        });
         if (!deleted) {
           throw new ApiError(404, "Artifact not found");
         }
@@ -137,10 +129,10 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
         },
       },
       async ({ params: { conversationId }, organizationId, user }) =>
-        skillSandboxArtifactService.listForConversation({
+        fileStore.list({
           organizationId,
-          userId: user.id,
           conversationId,
+          authorUserId: user.id,
         }),
     );
 
@@ -161,16 +153,22 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
       },
       async ({ organizationId, user }) => {
         const [own, shared] = await Promise.all([
-          skillSandboxArtifactService.listAllForUser({
+          fileStore.search({
             organizationId,
             userId: user.id,
+            scope: { kind: "personal" },
           }),
           projectService.listSharedProjectFiles({
             organizationId,
             userId: user.id,
           }),
         ]);
-        return { files: [...own, ...shared] };
+        // newest-first across personal + every shared project (the per-project
+        // fan-out in listSharedProjectFiles loses global ordering otherwise).
+        const files = [...own, ...shared].sort(
+          (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+        );
+        return { files };
       },
     );
   }

@@ -6,6 +6,7 @@ import SkillSandboxModel from "@/models/skill-sandbox";
 import SkillSandboxReplayEventModel from "@/models/skill-sandbox-replay-event";
 import { conversationFilesService } from "@/services/conversation-files";
 import { projectService } from "@/services/project";
+import { fileStore } from "@/skills-sandbox/file-store";
 import { expect, test } from "@/test";
 
 test("conversationFilesService.list groups generated + attachments with basenamed names and content URLs", async ({
@@ -29,7 +30,7 @@ test("conversationFilesService.list groups generated + attachments with basename
     defaultCwd: "/home/sandbox",
     isDefault: true,
   });
-  const artifact = await FileModel.create({
+  const artifact = await fileStore.put({
     organizationId: org.id,
     userId: user.id,
     projectId: null,
@@ -138,7 +139,7 @@ test("personal chat: myFiles is the owner's whole PFS minus this chat's outputs,
     defaultCwd: "/home/sandbox",
     isDefault: true,
   });
-  const ownOutput = await FileModel.create({
+  const ownOutput = await fileStore.put({
     organizationId: org.id,
     userId: user.id,
     projectId: null,
@@ -168,7 +169,7 @@ test("personal chat: myFiles is the owner's whole PFS minus this chat's outputs,
     conversationId: null,
     defaultCwd: "/home/sandbox",
   });
-  const elsewhere = await FileModel.create({
+  const elsewhere = await fileStore.put({
     organizationId: org.id,
     userId: user.id,
     projectId: null,
@@ -246,7 +247,7 @@ test("project chat: myFiles is the project's files, for any reader", async ({
     conversationId: null,
     defaultCwd: "/home/sandbox",
   });
-  const projectFile = await FileModel.create({
+  const projectFile = await fileStore.put({
     organizationId: org.id,
     userId: owner.id,
     projectId: project.id,
@@ -258,7 +259,7 @@ test("project chat: myFiles is the project's files, for any reader", async ({
     data: Buffer.from("in"),
   });
   // the owner's personal file must stay invisible in a project chat
-  await FileModel.create({
+  await fileStore.put({
     organizationId: org.id,
     userId: owner.id,
     projectId: null,
@@ -310,7 +311,7 @@ test("project chat: a requester without project access sees no project files", a
     conversationId: null,
     defaultCwd: "/home/sandbox",
   });
-  await FileModel.create({
+  await fileStore.put({
     organizationId: org.id,
     userId: owner.id,
     projectId: project.id,
@@ -364,7 +365,7 @@ test("projects off: myFiles is empty and projectName null, generated still shown
       isDefault: true,
     });
     // this chat's own output — still surfaces under `generated`
-    const ownOutput = await FileModel.create({
+    const ownOutput = await fileStore.put({
       organizationId: org.id,
       userId: user.id,
       projectId: null,
@@ -382,7 +383,7 @@ test("projects off: myFiles is empty and projectName null, generated still shown
       conversationId: null,
       defaultCwd: "/home/sandbox",
     });
-    await FileModel.create({
+    await fileStore.put({
       organizationId: org.id,
       userId: user.id,
       projectId: null,

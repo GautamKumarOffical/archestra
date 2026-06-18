@@ -1,8 +1,7 @@
 import config from "@/config";
 import ConversationAttachmentModel from "@/models/conversation-attachment";
-import FileModel from "@/models/file";
+import { fileStore } from "@/skills-sandbox/file-store";
 import { resolveProjectFileScope } from "@/skills-sandbox/project-file-scope";
-import { skillSandboxArtifactService } from "@/skills-sandbox/skill-sandbox-artifact-service";
 import { SkillSandboxError } from "@/skills-sandbox/types";
 import type { ConversationFilesResponse } from "@/types/conversation-file";
 import type { SandboxFileListItem } from "@/types/skill-sandbox";
@@ -23,7 +22,10 @@ class ConversationFilesService {
     requestingUserId: string;
   }): Promise<ConversationFilesResponse> {
     const [artifacts, attachments, accessibleScope] = await Promise.all([
-      FileModel.listMetadataByConversationId(params),
+      fileStore.list({
+        organizationId: params.organizationId,
+        conversationId: params.conversationId,
+      }),
       ConversationAttachmentModel.findByConversationIdWithoutData(
         params.conversationId,
       ),
@@ -32,11 +34,15 @@ class ConversationFilesService {
     const { files: accessible, projectName } = accessibleScope;
 
     // This conversation's own outputs are PFS rows too — keep them out of
-    // `myFiles` so they don't show twice.
-    const generatedIds = new Set(artifacts.map((a) => a.id));
+    // `myFiles` so they don't show twice. (Conversation files are always
+    // row-backed, so their ids are non-null.)
+    const generated = artifacts.filter(
+      (a): a is SandboxFileListItem & { id: string } => a.id !== null,
+    );
+    const generatedIds = new Set(generated.map((a) => a.id));
 
     return {
-      generated: artifacts.map((a) => ({
+      generated: generated.map((a) => ({
         id: a.id,
         name: a.filename,
         mimeType: a.mimeType,
@@ -108,31 +114,25 @@ class ConversationFilesService {
     }
 
     if (scope) {
-      const rows = await FileModel.listByProject({
+      const files = await fileStore.search({
         organizationId: params.organizationId,
-        projectId: scope.projectId,
-      });
-      return {
-        files: rows.map((row) => ({
-          id: row.id,
-          filename: row.filename,
-          mimeType: row.mimeType,
-          sizeBytes: row.sizeBytes,
-          createdAt: row.createdAt,
-          downloadable: true,
-          projectId: row.projectId,
+        userId: params.requestingUserId,
+        scope: {
+          kind: "project",
+          projectId: scope.projectId,
           projectName: scope.projectName,
-        })),
-        projectName: scope.projectName,
-      };
+        },
+      });
+      return { files, projectName: scope.projectName };
     }
 
     if (params.requestingUserId !== params.conversationOwnerUserId) {
       return { files: [], projectName: null };
     }
-    const files = await skillSandboxArtifactService.listAllForUser({
+    const files = await fileStore.search({
       organizationId: params.organizationId,
       userId: params.conversationOwnerUserId,
+      scope: { kind: "personal" },
     });
     return { files, projectName: null };
   }

@@ -3,7 +3,6 @@ import config from "@/config";
 import logger from "@/logging";
 import {
   ConversationAttachmentModel,
-  FileModel,
   SkillInvalidFilePathError,
   SkillSandboxFileModel,
   SkillSandboxModel,
@@ -20,6 +19,7 @@ import type { SkillSandbox } from "@/types";
 import { asSandboxId, type SandboxId } from "@/types";
 import { shellQuote } from "@/utils/shell-quote";
 import { getFileBytesStorage, storageFilename } from "./file-storage";
+import { fileStore } from "./file-store";
 import { resolveArtifactMime } from "./mime-sniff";
 import {
   SKILL_SANDBOX_ATTACHMENTS_DIR,
@@ -224,9 +224,9 @@ class SkillSandboxRuntimeService {
         buffer: data,
         claimed: params.mimeType,
       });
-      let row: Awaited<ReturnType<typeof FileModel.create>>;
+      let row: Awaited<ReturnType<typeof fileStore.put>>;
       try {
-        row = await FileModel.create({
+        row = await fileStore.put({
           organizationId: sandbox.organizationId,
           userId: sandbox.userId,
           projectId: params.projectId ?? null,

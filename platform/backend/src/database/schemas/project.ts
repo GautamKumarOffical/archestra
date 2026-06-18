@@ -35,8 +35,9 @@ const projectsTable = pgTable(
     updatedAt: timestamp("updated_at", { mode: "date" }).notNull().defaultNow(),
   },
   (table) => [
-    // one project name per user.
-    uniqueIndex("projects_user_name_uidx").on(table.userId, table.name),
+    // one project name per organization — the name is the project's folder in
+    // the filesystem file store, so it must be unique across the org's members.
+    uniqueIndex("projects_org_name_uidx").on(table.organizationId, table.name),
   ],
 );
 

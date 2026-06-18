@@ -209,6 +209,31 @@ If you run both the platform and worker pods and want them to write to the same 
 
 Chart-managed diagnostics PVCs are validated conservatively. If more than one diagnostics-writing pod can run at the same time, including during rolling updates, the chart requires `ReadWriteMany`. A single `ReadWriteOnce` claim is only safe for single-pod deployments with non-overlapping updates.
 
+#### Filesystem file storage (PVC)
+
+By default, persistent "My Files" bytes live in Postgres (`bytea`). Set the provider to `filesystem` to store them as real files on a mounted volume instead, laid out flat by owner: a user's personal files go to `<root>/<email>/<filename>` and a project's files go to `<root>/<project_name>/<filename>`. The folder layout makes the bytes human-browsable on the volume. Provider selection only affects new writes; reads dispatch per stored file, so existing `db`-stored files keep working alongside `filesystem`-stored ones.
+
+To enable it, set the provider in your values:
+
+```yaml
+archestra:
+  fileStorage:
+    provider: filesystem
+```
+
+When `provider: filesystem`, the chart provisions a PVC (or uses `archestra.fileStorage.filesystem.persistence.existingClaim`) mounted at `archestra.fileStorage.filesystem.mountPath` (default `/data/archestra_results`) and sets `ARCHESTRA_FILE_STORAGE_PROVIDER` and `ARCHESTRA_FILE_STORAGE_FILESYSTEM_ROOT` automatically.
+
+Available values:
+
+- `archestra.fileStorage.provider` - File byte storage provider: `db` (default) or `filesystem`
+- `archestra.fileStorage.filesystem.mountPath` - Mount path / storage root (default: `/data/archestra_results`)
+- `archestra.fileStorage.filesystem.persistence.existingClaim` - Use an existing PVC instead of creating one
+- `archestra.fileStorage.filesystem.persistence.storageClassName` - StorageClass for the chart-managed PVC
+- `archestra.fileStorage.filesystem.persistence.size` - PVC storage request (default: `50Gi`)
+- `archestra.fileStorage.filesystem.persistence.accessModes` - PVC access modes (default: `ReadWriteOnce`)
+
+A chart-managed `ReadWriteOnce` claim only supports a single writer. Multi-replica or HPA deployments need `ReadWriteMany` (with a storage class that supports it); the chart fails the render otherwise. A single `ReadWriteOnce` claim is only safe for single-pod deployments with non-overlapping rollouts.
+
 #### MCP Server Runtime Configuration
 
 **Orchestrator Settings**:
@@ -842,6 +867,17 @@ The following environment variables can be used to configure Archestra Platform.
 - **`ARCHESTRA_DYNAMIC_TOOL_ACCESS_ENABLED`** - Exposes the dynamic tool access controls: the per-agent "All / Custom" tools selector and the per-server "Agent connections" (on-behalf-of vs pinned service account) selector. When off, both controls are hidden and new agents stay on "Custom" (explicitly assigned tools).
   - Default: `false`
   - Values: `true`, `false`
+
+- **`ARCHESTRA_FILE_STORAGE_PROVIDER`** - Where persistent "My Files" bytes are stored.
+  - Default: `db`
+  - Values: `db`, `filesystem`
+  - `db` keeps bytes in Postgres (`bytea`); `filesystem` writes them to a mounted volume / PVC.
+  - The two providers are co-equal: the active provider is used for new writes, while reads dispatch per stored file, so a deployment can hold a mix of `db`-stored and `filesystem`-stored files.
+  - See [Filesystem file storage (PVC)](#filesystem-file-storage-pvc) for the Helm setup.
+
+- **`ARCHESTRA_FILE_STORAGE_FILESYSTEM_ROOT`** - Absolute path to the storage root (e.g. a PVC mount).
+  - Required when `ARCHESTRA_FILE_STORAGE_PROVIDER=filesystem`
+  - Example: `/data/archestra_results`
 
 - **`ARCHESTRA_GIT_BINARY_PATH`** - Path to the `git` binary. The public marketplace endpoint shells out to `git http-backend` (CGI) for clone/pull traffic — make sure the binary is present in the backend container image.
   - Default: `git`

@@ -2,6 +2,7 @@ import config from "@/config";
 import { FileModel, SkillSandboxModel } from "@/models";
 import type { FastifyInstanceWithZod } from "@/server";
 import { createFastifyInstance } from "@/server";
+import { fileStore } from "@/skills-sandbox/file-store";
 import { afterEach, beforeEach, describe, expect, test } from "@/test";
 import type { User } from "@/types";
 
@@ -33,7 +34,7 @@ async function seedArtifact(params: {
   projectId?: string | null;
 }) {
   const path = params.path ?? "/sandbox/skills/example/out.png";
-  return await FileModel.create({
+  return await fileStore.put({
     organizationId: params.organizationId,
     userId: params.userId,
     projectId: params.projectId ?? null,
@@ -632,14 +633,12 @@ describe("DELETE /api/skill-sandbox/artifacts/:artifactId", () => {
       projectId: project.id,
     });
 
-    // a non-member of the project cannot delete (checked via the service)
-    const { skillSandboxArtifactService } = await import(
-      "@/skills-sandbox/skill-sandbox-artifact-service"
-    );
+    // a non-member of the project cannot delete (checked via the store)
+    const { fileStore } = await import("@/skills-sandbox/file-store");
     const stranger = await makeUser({ email: "delete-stranger@test.com" });
     expect(
-      await skillSandboxArtifactService.deleteArtifactForUser({
-        artifactId: produced.id,
+      await fileStore.delete({
+        ref: produced.id,
         organizationId,
         userId: stranger.id,
       }),

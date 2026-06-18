@@ -215,24 +215,26 @@ export class FilesystemBytesStorage implements FileBytesStorage {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    const out: DiskEntry[] = [];
-    for (const entry of entries) {
-      if (!entry.isFile()) continue; // skips subdirectories and symlinks
-      let name: string;
-      try {
-        name = safeSegment(entry.name);
-      } catch {
-        continue; // un-addressable name (control chars, etc.)
-      }
-      if (name !== entry.name) continue; // trimmed/normalized — can't round-trip
-      const stat = await fs.lstat(path.join(dir, entry.name));
-      out.push({
-        relPath: `${safeFolder}/${name}`,
-        sizeBytes: stat.size,
-        mtime: stat.mtime,
+    // keep only addressable, top-level regular files, then stat them in parallel.
+    const names = entries
+      .filter((entry) => entry.isFile()) // skips subdirectories and symlinks
+      .map((entry) => entry.name)
+      .filter((name) => {
+        try {
+          // un-addressable (control chars) or trimmed names can't round-trip.
+          return safeSegment(name) === name;
+        } catch {
+          return false;
+        }
       });
-    }
-    return out;
+    const stats = await Promise.all(
+      names.map((name) => fs.lstat(path.join(dir, name))),
+    );
+    return names.map((name, i) => ({
+      relPath: `${safeFolder}/${name}`,
+      sizeBytes: stats[i].size,
+      mtime: stats[i].mtime,
+    }));
   }
 
   async getByPath(relPath: string): Promise<Buffer> {

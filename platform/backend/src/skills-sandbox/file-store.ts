@@ -11,7 +11,7 @@ import type {
   SandboxArtifactRow,
   SandboxFileListItem,
 } from "@/types";
-import { safeSegment } from "./file-path";
+import { safeSegment, UnsafePathError } from "./file-path";
 import {
   FileBytesMissingError,
   FilePathConflictError,
@@ -116,7 +116,15 @@ class FileStore {
       if (!(await this.canAccessFolder({ folder: disk.folder, ...params }))) {
         return null;
       }
-      const data = await getFileBytesStorage().getByPath(disk.relPath);
+      let data: Buffer;
+      try {
+        data = await getFileBytesStorage().getByPath(disk.relPath);
+      } catch (error) {
+        // a symlink escaping the root reads as "not found", not a 500 — the
+        // blocked path must be indistinguishable from an absent file.
+        if (error instanceof UnsafePathError) return null;
+        throw error;
+      }
       return {
         id: null,
         filename: disk.filename,

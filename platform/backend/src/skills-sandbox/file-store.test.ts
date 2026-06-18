@@ -686,4 +686,69 @@ describe("fileStore disk overlay (filesystem provider)", () => {
       }),
     ).toBeNull();
   });
+
+  test("crafted/adversarial fd_ refs resolve to null, never an error", async ({
+    makeUser,
+    makeOrganization,
+  }) => {
+    const org = await makeOrganization();
+    const user = await makeUser();
+    const craft = (rel: string) =>
+      `fd_${Buffer.from(rel, "utf8").toString("base64url")}`;
+
+    for (const rel of [
+      "../../etc/passwd", // traversal
+      `${user.email}/../../etc/passwd`, // traversal under a real folder
+      "a/b/c.txt", // not top-level (3 segments)
+      `${user.email}/.hidden`, // leading-dot segment
+      "x".repeat(900), // oversized, single segment
+    ]) {
+      const result = await fileStore.get({
+        ref: craft(rel),
+        organizationId: org.id,
+        userId: user.id,
+      });
+      expect(result).toBeNull();
+    }
+    // a garbage (non-decodable) fd_ ref is also just "not found"
+    expect(
+      await fileStore.get({
+        ref: "fd_!!!notbase64!!!",
+        organizationId: org.id,
+        userId: user.id,
+      }),
+    ).toBeNull();
+  });
+
+  test("a symlinked disk entry reads as not-found (no 500)", async ({
+    makeUser,
+    makeOrganization,
+  }) => {
+    const org = await makeOrganization();
+    const user = await makeUser();
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "fstore-leak-"));
+    await fs.writeFile(path.join(outside, "secret"), "leak");
+    const folderDir = path.join(root, user.email);
+    await fs.mkdir(folderDir, { recursive: true });
+    await fs.symlink(
+      path.join(outside, "secret"),
+      path.join(folderDir, "ln.txt"),
+    );
+    try {
+      // not surfaced by search (symlinks are skipped)
+      const listed = await fileStore.search({
+        organizationId: org.id,
+        userId: user.id,
+        scope: { kind: "personal" },
+      });
+      expect(listed.find((i) => i.filename === "ln.txt")).toBeUndefined();
+      // and a crafted ref to it reads as null, not a thrown error
+      const ref = `fd_${Buffer.from(`${user.email}/ln.txt`, "utf8").toString("base64url")}`;
+      expect(
+        await fileStore.get({ ref, organizationId: org.id, userId: user.id }),
+      ).toBeNull();
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
 });

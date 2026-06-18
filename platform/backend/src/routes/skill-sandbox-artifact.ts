@@ -13,6 +13,15 @@ import {
 } from "@/types";
 
 /**
+ * An artifact handle: a row UUID, or a bounded `fd_` ref for a disk-only file.
+ * Bounding the length/charset here keeps a malformed/huge ref from reaching the
+ * decoder (the store still validates the decoded path).
+ */
+const ARTIFACT_REF = z
+  .string()
+  .regex(/^(?:[0-9a-fA-F-]{36}|fd_[A-Za-z0-9_-]{1,512})$/);
+
+/**
  * Serves bytes from `skill_sandbox_files` (kind `artifact`) back to the browser so the UI
  * can render previews or trigger downloads. The MCP tool only ever returns
  * metadata (`ArtifactRef`); this is the only path that exposes the actual
@@ -40,7 +49,7 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
           "known-safe raster images; download for everything else.",
         tags: ["Skills"],
         // a row UUID, or an `fd_` ref for a hand-dropped (disk-only) file.
-        params: z.object({ artifactId: z.string().min(1) }),
+        params: z.object({ artifactId: ARTIFACT_REF }),
         // no `response` schema: this endpoint streams raw bytes, not JSON,
         // so the zod type-provider would reject the Buffer payload. The
         // global error handler still formats 4xx/5xx as JSON.

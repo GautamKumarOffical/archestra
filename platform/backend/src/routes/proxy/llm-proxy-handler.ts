@@ -76,6 +76,7 @@ import {
   virtualKeyRateLimiter,
 } from "./llm-proxy-auth";
 import {
+  abortUpstreamOnClientDisconnect,
   buildInteractionRecord,
   calculateInteractionCosts,
   handleError,
@@ -1004,16 +1005,11 @@ async function handleStreaming<
     `[${providerName}Proxy] Starting streaming request`,
   );
 
-  const upstreamAbort = new AbortController();
-
-  // Cancel the upstream call if the inbound client disconnects (Stop / abort).
-  const onClientClose = () => {
-    if (!streamCompleted && !reply.raw.writableFinished) {
-      upstreamAbort.abort();
-    }
-  };
-
-  reply.raw.on("close", onClientClose);
+  const [upstreamAbortSignal, unsubscribeFromClientDisconnect] =
+    abortUpstreamOnClientDisconnect(
+      reply,
+      () => streamCompleted || reply.raw.writableFinished,
+    );
 
   try {
     // Execute streaming request with tracing — the span covers the full streaming
@@ -1042,7 +1038,7 @@ async function handleStreaming<
         const stream = await provider.executeStream(
           client,
           request,
-          upstreamAbort.signal,
+          upstreamAbortSignal,
         );
 
         // Process chunks
@@ -1285,7 +1281,7 @@ async function handleStreaming<
       provider.extractInternalCode.bind(provider),
     );
   } finally {
-    reply.raw.off("close", onClientClose);
+    unsubscribeFromClientDisconnect();
 
     // Always record interaction (whether stream completed or was aborted)
     if (!streamCompleted) {
@@ -1432,15 +1428,8 @@ async function handleNonStreaming<
     `[${providerName}Proxy] Starting non-streaming request`,
   );
 
-  // Cancel the upstream call if the inbound client disconnects (Stop / abort).
-  const upstreamAbort = new AbortController();
-
-  const onClientClose = () => {
-    if (!reply.raw.writableEnded) {
-      upstreamAbort.abort();
-    }
-  };
-  reply.raw.on("close", onClientClose);
+  const [upstreamAbortSignal, unsubscribeFromClientDisconnect] =
+    abortUpstreamOnClientDisconnect(reply, () => reply.raw.writableEnded);
 
   // Execute request with tracing
   const { responseAdapter } = await utils.tracing
@@ -1468,7 +1457,7 @@ async function handleNonStreaming<
         const result = await provider.execute(
           client,
           request,
-          upstreamAbort.signal,
+          upstreamAbortSignal,
         );
         const adapter = provider.createResponseAdapter(result);
 
@@ -1530,7 +1519,7 @@ async function handleNonStreaming<
       },
     })
     .finally(() => {
-      reply.raw.off("close", onClientClose);
+      unsubscribeFromClientDisconnect();
     });
 
   const toolCalls = responseAdapter.getToolCalls();

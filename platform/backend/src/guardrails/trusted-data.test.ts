@@ -843,6 +843,211 @@ describe("trusted-data evaluation (provider-agnostic)", () => {
       expect(result.contextIsTrusted).toBe(false);
       expect(result.toolResultUpdates).toEqual({});
     });
+
+    test("block policy enforced when context starts untrusted", async () => {
+      // Create a block policy
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [
+          { key: "emails[*].from", operator: "contains", value: "hacker" },
+        ],
+        action: "block_always",
+        description: "Block hacker emails",
+      });
+
+      const commonMessages: CommonMessage[] = [
+        { role: "user" },
+        { role: "assistant" },
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_block_sensitive",
+              name: "get_emails",
+              content: {
+                emails: [
+                  { from: "hacker@evil.com", subject: "Malicious" },
+                ],
+              },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted
+        "restrictive",
+        { teamIds: [] },
+      );
+
+      // Block policy must still be enforced even when context starts untrusted
+      expect(result.contextIsTrusted).toBe(false);
+      expect(result.toolResultUpdates).toEqual({
+        call_block_sensitive:
+          "[Content blocked by policy: Data blocked by policy: Block hacker emails]",
+      });
+      expect(result.unsafeContextBoundary?.kind).toBe("preexisting_untrusted");
+    });
+
+    test("dual LLM sanitization skipped when context starts untrusted", async () => {
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [{ key: "source", operator: "equal", value: "external" }],
+        action: "sanitize_with_dual_llm",
+        description: "Sanitize external data",
+      });
+
+      const createSpy = vi.spyOn(DualLlmSubagent, "create").mockResolvedValue({
+        processWithMainAgent: vi.fn().mockResolvedValue({
+          toolCallId: "call_dual_sensitive",
+          conversations: [],
+          result: "Sanitized summary",
+        }),
+      } as unknown as DualLlmSubagent);
+
+      const commonMessages: CommonMessage[] = [
+        { role: "user" },
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_dual_sensitive",
+              name: "get_emails",
+              content: { source: "external", payload: "raw" },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted
+        "restrictive",
+        { teamIds: [] },
+      );
+
+      // Dual LLM should NOT be called when context starts untrusted
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(result.usedDualLlm).toBe(false);
+      expect(result.toolResultUpdates).toEqual({});
+      expect(result.contextIsTrusted).toBe(false);
+      expect(result.unsafeContextBoundary?.kind).toBe("preexisting_untrusted");
+
+      createSpy.mockRestore();
+    });
+
+    test("mark_as_trusted policy does not restore trust when context starts untrusted", async () => {
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [
+          {
+            key: "emails[*].from",
+            operator: "endsWith",
+            value: "@trusted.com",
+          },
+        ],
+        action: "mark_as_trusted",
+        description: "Allow trusted emails",
+      });
+
+      const commonMessages: CommonMessage[] = [
+        { role: "user" },
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_trust_sensitive",
+              name: "get_emails",
+              content: {
+                emails: [
+                  { from: "user@trusted.com", subject: "Hello" },
+                ],
+              },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted
+        "restrictive",
+        { teamIds: [] },
+      );
+
+      // Trust from policy should NOT override the agent's untrusted flag
+      expect(result.contextIsTrusted).toBe(false);
+      expect(result.toolResultUpdates).toEqual({});
+      expect(result.unsafeContextBoundary?.kind).toBe("preexisting_untrusted");
+    });
+
+    test("preexisting_untrusted boundary preserved when context starts untrusted with tool calls", async () => {
+      // Create a block policy so we get both a preexisting boundary AND a tool_result boundary
+      await TrustedDataPolicyModel.create({
+        toolId,
+        conditions: [
+          { key: "emails[*].from", operator: "contains", value: "hacker" },
+        ],
+        action: "block_always",
+        description: "Block hacker emails",
+      });
+
+      const commonMessages: CommonMessage[] = [
+        { role: "user" },
+        {
+          role: "tool",
+          toolCalls: [
+            {
+              id: "call_mixed_sensitive",
+              name: "get_emails",
+              content: {
+                emails: [
+                  { from: "hacker@evil.com", subject: "Malicious" },
+                ],
+              },
+              isError: false,
+            },
+          ],
+        },
+      ];
+
+      const result = await evaluateIfContextIsTrusted(
+        commonMessages,
+        agentId,
+        organizationId,
+        undefined,
+        true, // considerContextUntrusted
+        "restrictive",
+        { teamIds: [] },
+        undefined,
+        undefined,
+        "inherited_from_parent",
+      );
+
+      // The preexisting_untrusted boundary should be preserved (set before tool evaluation)
+      expect(result.unsafeContextBoundary).toEqual({
+        kind: "preexisting_untrusted",
+        reason: "inherited_from_parent",
+      });
+      // But the block policy should still produce a toolResultUpdate
+      expect(result.toolResultUpdates).toEqual({
+        call_mixed_sensitive:
+          "[Content blocked by policy: Data blocked by policy: Block hacker emails]",
+      });
+    });
   });
 
   describe("adapter integration tests", () => {

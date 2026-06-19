@@ -40,10 +40,16 @@ import { Button } from "@/components/ui/button";
 import { DataTable } from "@/components/ui/data-table";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { TruncatedTooltip } from "@/components/ui/truncated-tooltip";
 import { DEFAULT_TABLE_LIMIT } from "@/consts";
 import {
   formatFileSize,
+  getEmbeddingErrorLabel,
   type KnowledgeFile,
   useDeleteKnowledgeFile,
   useKnowledgeFilesPaginated,
@@ -590,9 +596,10 @@ function FileStatusBadge({ file }: { file: KnowledgeFile }) {
     );
   }
 
-  return (
+  const isEmbeddingFailed = file.embeddingStatus === "failed";
+  const badge = (
     <Badge
-      variant={file.embeddingStatus === "failed" ? "destructive" : "secondary"}
+      variant={isEmbeddingFailed ? "destructive" : "secondary"}
       className="text-xs"
     >
       {file.embeddingStatus === "processing" && (
@@ -601,6 +608,19 @@ function FileStatusBadge({ file }: { file: KnowledgeFile }) {
       {file.embeddingStatus === "completed" ? "Indexed" : file.embeddingStatus}
     </Badge>
   );
+
+  if (isEmbeddingFailed && file.embeddingError) {
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>{badge}</TooltipTrigger>
+        <TooltipContent className="max-w-xs">
+          {getEmbeddingErrorLabel(file.embeddingError)}
+        </TooltipContent>
+      </Tooltip>
+    );
+  }
+
+  return badge;
 }
 
 function VisibilityBadge({ file }: { file: KnowledgeFile }) {
@@ -663,13 +683,3 @@ function DeleteKnowledgeFileDialog({
       open={open}
       onOpenChange={onOpenChange}
       title="Delete File"
-      description="This removes the uploaded file and its indexed content."
-      confirmLabel="Delete File"
-      isPending={deleteFile.isPending}
-      onConfirm={async () => {
-        const result = await deleteFile.mutateAsync(fileId);
-        if (result) onOpenChange(false);
-      }}
-    />
-  );
-}

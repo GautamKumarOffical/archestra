@@ -2,6 +2,7 @@ import type {
   SupportedProvider,
   SupportedProviderDiscriminator,
 } from "@archestra/shared";
+import type { EmbeddingError } from "@/types/kb-document";
 import { AzureEmbeddingError, callAzureEmbedding } from "./azure";
 import { callGeminiEmbedding, GeminiEmbeddingError } from "./gemini";
 import { callOpenAIEmbedding, OpenAIEmbeddingError } from "./openai";
@@ -93,4 +94,44 @@ export function getEmbeddingRetryDelayMs(
   }
 
   return fallbackDelayMs;
+}
+
+/**
+ * Classify an embedding error into a categorized enum value.
+ * Used to store a structured error type on the document so the UI
+ * can present a human-readable explanation to the user.
+ */
+export function classifyEmbeddingError(error: unknown): EmbeddingError {
+  const status = getErrorStatus(error);
+
+  if (status === 429) return "rate_limit";
+  if (status === 401 || status === 403) return "auth_error";
+  if (status === 404) return "model_not_found";
+  if (status !== null && status >= 500) return "server_error";
+
+  const message = getErrorMessage(error);
+  if (
+    /dimension/i.test(message) &&
+    (/mismatch/i.test(message) || /does not match/i.test(message))
+  ) {
+    return "dimensions_mismatch";
+  }
+
+  return "unknown";
+}
+
+function getErrorStatus(error: unknown): number | null {
+  if (
+    error instanceof AzureEmbeddingError ||
+    error instanceof GeminiEmbeddingError ||
+    error instanceof OpenAIEmbeddingError
+  ) {
+    return error.status;
+  }
+  return null;
+}
+
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
 }

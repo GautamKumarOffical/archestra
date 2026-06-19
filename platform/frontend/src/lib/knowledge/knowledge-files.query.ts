@@ -231,6 +231,24 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export type EmbeddingError =
+  archestraApiTypes.GetKnowledgeFilesResponses["200"]["data"][number]["embeddingError"];
+
+const EMBEDDING_ERROR_LABELS: Record<string, string> = {
+  rate_limit: "Rate limit exceeded — the embedding API rejected the request due to too many calls",
+  auth_error: "Authentication failed — check your embedding API key (401/403 error)",
+  model_not_found: "Embedding model not found — the configured model does not exist at the provider",
+  server_error: "Embedding API server error — the provider returned a 5xx response",
+  dimensions_mismatch:
+    "Dimensions mismatch — the configured embedding dimensions are not supported by the model",
+  unknown: "Embedding failed — an unexpected error occurred",
+};
+
+export function getEmbeddingErrorLabel(error: EmbeddingError): string {
+  if (!error) return "";
+  return EMBEDDING_ERROR_LABELS[error] ?? "Embedding failed";
+}
+
 function hasActiveKnowledgeFileStatus(file: KnowledgeFileStatusFields) {
   return (
     ACTIVE_STATUSES.has(file.processingStatus) ||
@@ -251,29 +269,4 @@ function showUploadResultToasts(results: UploadResult[]) {
 
   if (created.length > 0) {
     toast.success(
-      `${created.length} file${created.length > 1 ? "s" : ""} uploaded and queued for indexing`,
-    );
-  }
-  if (duplicates.length > 0) {
-    toast.warning(
-      `${duplicates.length} file${duplicates.length > 1 ? "s already exist" : " already exists"}`,
-    );
-  }
-  if (skipped.length > 0) {
-    toast.error(
-      `${skipped.length} file${skipped.length > 1 ? "s" : ""} skipped`,
-    );
-  }
-}
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result as string;
-      resolve(dataUrl.substring(dataUrl.indexOf(",") + 1));
-    };
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
+      `${created.length} file${created.length > 1 ? "s" : ""} uploaded and q

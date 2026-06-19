@@ -63,25 +63,21 @@ export async function evaluateIfContextIsTrusted(
   let usedDualLlm = false;
   let unsafeContextBoundary: UnsafeContextBoundary | undefined;
 
-  // If agent configured to consider context untrusted from the beginning,
-  // mark context as untrusted immediately and skip evaluation
+  // When the agent is configured to consider context untrusted from the start,
+  // seed the untrusted state but still evaluate tool result policies so that
+  // block_always policies are enforced (blocked results must be replaced).
   if (considerContextUntrusted) {
+    hasUntrustedData = true;
+    unsafeContextBoundary = {
+      kind: "preexisting_untrusted",
+      reason:
+        initialUntrustedReason ??
+        UNSAFE_CONTEXT_BOUNDARY_REASON.agentConfiguredUntrusted,
+    };
     logger.debug(
       { agentId },
-      "[trustedData] evaluateIfContextIsTrusted: context marked untrusted by agent config",
+      "[trustedData] evaluateIfContextIsTrusted: context marked untrusted by agent config, continuing to evaluate policies",
     );
-    return {
-      toolResultUpdates: {},
-      contextIsTrusted: false,
-      usedDualLlm: false,
-      dualLlmAnalyses: [],
-      unsafeContextBoundary: {
-        kind: "preexisting_untrusted",
-        reason:
-          initialUntrustedReason ??
-          UNSAFE_CONTEXT_BOUNDARY_REASON.agentConfiguredUntrusted,
-      },
-    };
   }
 
   // First, collect all tool calls from all messages
@@ -112,11 +108,11 @@ export async function evaluateIfContextIsTrusted(
   if (allToolCalls.length === 0) {
     logger.debug(
       { agentId },
-      "[trustedData] evaluateIfContextIsTrusted: no tool calls found, context is trusted",
+      "[trustedData] evaluateIfContextIsTrusted: no tool calls found",
     );
     return {
       toolResultUpdates,
-      contextIsTrusted: true,
+      contextIsTrusted: !hasUntrustedData,
       usedDualLlm: false,
       dualLlmAnalyses: [],
       unsafeContextBoundary,
@@ -198,7 +194,7 @@ export async function evaluateIfContextIsTrusted(
         toolCallId,
         toolName,
       });
-    } else if (shouldSanitizeWithDualLlm) {
+    } else if (shouldSanitizeWithDualLlm && !considerContextUntrusted) {
       if (!usedDualLlm && onDualLlmStart) {
         logger.debug(
           { agentId, toolCallId },

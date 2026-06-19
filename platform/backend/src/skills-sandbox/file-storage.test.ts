@@ -7,154 +7,124 @@ import { describe, expect, test } from "@/test";
 import type { StoredBlobRow } from "@/types";
 import { UnsafePathError } from "./file-path";
 import {
+  deleteRowBytes,
   FileBytesMissingError,
   FilePathConflictError,
-  FilesystemBytesStorage,
-  getFileBytesStorage,
+  FilesystemObjectStore,
+  getObjectStore,
+  type OwnerScope,
+  readRowBytes,
   storageFilename,
 } from "./file-storage";
 
-describe("getFileBytesStorage (db provider)", () => {
-  const storage = getFileBytesStorage();
+function userScope(label: string): OwnerScope {
+  return { kind: "user", userId: "u1", label };
+}
 
-  test("put echoes bytes back as dbData with no objectKey", async () => {
-    const data = Buffer.from("hello sandbox");
-    const stored = await storage.put({
-      folder: "user@example.com",
-      filename: "out.txt",
-      data,
-    });
-    expect(stored.objectKey).toBeNull();
-    expect(stored.dbData).toBe(data);
-    expect(stored.provider).toBe("db");
+describe("readRowBytes / getObjectStore (inline db provider)", () => {
+  test("getObjectStore is null under the db provider", () => {
+    expect(config.fileStorage.provider).toBe("db");
+    expect(getObjectStore()).toBeNull();
   });
 
-  test("get returns row bytes as a Buffer when pg returns Buffer", async () => {
-    const bytes = await storage.get({
+  test("reads inline bytes (pg Buffer)", async () => {
+    const bytes = await readRowBytes({
       data: Buffer.from("abc"),
     } as StoredBlobRow);
     expect(Buffer.isBuffer(bytes)).toBe(true);
     expect(bytes.toString()).toBe("abc");
   });
 
-  test("get normalizes Uint8Array rows (PGlite) to Buffer", async () => {
-    const bytes = await storage.get({
+  test("normalizes Uint8Array rows (PGlite) to Buffer", async () => {
+    const bytes = await readRowBytes({
       data: new Uint8Array([0x61, 0x62, 0x63]),
     } as unknown as StoredBlobRow);
-    expect(Buffer.isBuffer(bytes)).toBe(true);
     expect(bytes.toString()).toBe("abc");
   });
 
-  test("get throws FileBytesMissingError when the row has no bytes", async () => {
+  test("throws FileBytesMissingError when the inline row has no bytes", async () => {
     await expect(
-      storage.get({ id: "x", data: null } as StoredBlobRow),
+      readRowBytes({ id: "x", data: null } as StoredBlobRow),
     ).rejects.toBeInstanceOf(FileBytesMissingError);
   });
 
-  test("delete is a no-op for db blobs", async () => {
+  test("deleteRowBytes is a no-op for inline db blobs", async () => {
     await expect(
-      storage.delete({ provider: "db", objectKey: null }),
+      deleteRowBytes({ provider: "db", objectKey: null }),
     ).resolves.toBeUndefined();
   });
 });
 
-describe("FilesystemBytesStorage", () => {
+describe("FilesystemObjectStore", () => {
   let root: string;
-  let storage: FilesystemBytesStorage;
+  let store: FilesystemObjectStore;
 
   beforeEach(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), "fbs-"));
-    storage = new FilesystemBytesStorage(() => root);
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "fos-"));
+    store = new FilesystemObjectStore(() => root);
   });
   afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  function fsRow(objectKey: string): StoredBlobRow {
-    return {
-      id: "row",
-      data: null,
-      storageProvider: "filesystem",
-      objectKey,
-    };
-  }
-
-  test("put writes the bytes under <root>/<folder>/<filename> and round-trips", async () => {
-    const stored = await storage.put({
-      folder: "user@example.com",
-      filename: "report.pdf",
+  test("write lays bytes under <root>/<label>/<name> and round-trips by key", async () => {
+    const { key } = await store.write({
+      scope: userScope("user@example.com"),
+      name: "report.pdf",
       data: Buffer.from("pdf-bytes"),
     });
-    expect(stored).toEqual({
-      provider: "filesystem",
-      objectKey: "user@example.com/report.pdf",
-      dbData: null,
-    });
+    expect(key).toBe("user@example.com/report.pdf");
     const onDisk = await fs.readFile(
       path.join(root, "user@example.com", "report.pdf"),
     );
     expect(onDisk.toString()).toBe("pdf-bytes");
-    const got = await storage.get(fsRow(stored.objectKey as string));
-    expect(got.toString()).toBe("pdf-bytes");
-    // no temp files left behind
-    const entries = await fs.readdir(path.join(root, "user@example.com"));
-    expect(entries).toEqual(["report.pdf"]);
+    expect((await store.read(key)).toString()).toBe("pdf-bytes");
+    expect(await fs.readdir(path.join(root, "user@example.com"))).toEqual([
+      "report.pdf",
+    ]);
   });
 
-  test("put refuses to overwrite an existing file (exclusive create)", async () => {
-    await storage.put({
-      folder: "proj",
-      filename: "a.txt",
-      data: Buffer.from("first"),
-    });
+  test("write refuses to overwrite an existing object (exclusive)", async () => {
+    const scope = userScope("proj");
+    await store.write({ scope, name: "a.txt", data: Buffer.from("first") });
     await expect(
-      storage.put({
-        folder: "proj",
-        filename: "a.txt",
-        data: Buffer.from("second"),
-      }),
+      store.write({ scope, name: "a.txt", data: Buffer.from("second") }),
     ).rejects.toBeInstanceOf(FilePathConflictError);
-    // the original bytes are intact
-    const got = await storage.get(fsRow("proj/a.txt"));
-    expect(got.toString()).toBe("first");
+    expect((await store.read("proj/a.txt")).toString()).toBe("first");
   });
 
-  test("get throws FileBytesMissingError for a missing file", async () => {
-    await expect(storage.get(fsRow("proj/missing.txt"))).rejects.toBeInstanceOf(
+  test("read throws FileBytesMissingError for a missing object", async () => {
+    await expect(store.read("proj/missing.txt")).rejects.toBeInstanceOf(
       FileBytesMissingError,
     );
   });
 
-  test("get refuses to follow a symlink (O_NOFOLLOW)", async () => {
+  test("read refuses to follow a symlink (O_NOFOLLOW)", async () => {
     const secret = path.join(root, "secret.txt");
     await fs.writeFile(secret, "secret");
-    const folderDir = path.join(root, "proj");
-    await fs.mkdir(folderDir, { recursive: true });
-    await fs.symlink(secret, path.join(folderDir, "link.txt"));
-    await expect(storage.get(fsRow("proj/link.txt"))).rejects.toBeInstanceOf(
+    await fs.mkdir(path.join(root, "proj"), { recursive: true });
+    await fs.symlink(secret, path.join(root, "proj", "link.txt"));
+    await expect(store.read("proj/link.txt")).rejects.toBeInstanceOf(
       FileBytesMissingError,
     );
   });
 
-  test("rejects object keys that escape the root", async () => {
-    await expect(storage.get(fsRow("../escape.txt"))).rejects.toThrow(
-      /escape|illegal|separator|reserved/i,
-    );
+  test("rejects keys that escape the root", async () => {
+    await expect(store.read("../escape.txt")).rejects.toThrow(UnsafePathError);
   });
 
   test("refuses a symlinked owner folder that escapes the root", async () => {
-    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "fbs-outside-"));
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), "fos-out-"));
     await fs.writeFile(path.join(outside, "f.txt"), "leak");
-    // <root>/evil -> outside (a directory outside the storage root)
     await fs.symlink(outside, path.join(root, "evil"));
     try {
-      await expect(storage.get(fsRow("evil/f.txt"))).rejects.toBeInstanceOf(
+      await expect(store.read("evil/f.txt")).rejects.toBeInstanceOf(
         UnsafePathError,
       );
       await expect(
-        storage.put({
-          folder: "evil",
-          filename: "x.txt",
+        store.write({
+          scope: userScope("evil"),
+          name: "x.txt",
           data: Buffer.from("x"),
         }),
       ).rejects.toBeInstanceOf(UnsafePathError);
@@ -163,35 +133,45 @@ describe("FilesystemBytesStorage", () => {
     }
   });
 
-  test("delete removes the file and tolerates a missing one", async () => {
-    const stored = await storage.put({
-      folder: "proj",
-      filename: "del.txt",
+  test("remove deletes the object and tolerates a missing one", async () => {
+    const { key } = await store.write({
+      scope: userScope("proj"),
+      name: "del.txt",
       data: Buffer.from("x"),
     });
-    await storage.delete({
-      provider: "filesystem",
-      objectKey: stored.objectKey,
-    });
-    await expect(storage.get(fsRow("proj/del.txt"))).rejects.toBeInstanceOf(
-      FileBytesMissingError,
-    );
-    // second delete is a no-op
-    await expect(
-      storage.delete({ provider: "filesystem", objectKey: stored.objectKey }),
-    ).resolves.toBeUndefined();
+    await store.remove(key);
+    await expect(store.read(key)).rejects.toBeInstanceOf(FileBytesMissingError);
+    await expect(store.remove(key)).resolves.toBeUndefined();
+  });
+
+  test("enumerate lists top-level objects, skipping subdirs and symlinks", async () => {
+    const scope = userScope("user@example.com");
+    await store.write({ scope, name: "a.txt", data: Buffer.from("a") });
+    const dir = path.join(root, "user@example.com");
+    await fs.writeFile(path.join(dir, "b.txt"), "bb"); // dropped by hand
+    await fs.mkdir(path.join(dir, "sub")); // subdir → skipped
+    await fs.symlink(
+      path.join(root, "user@example.com", "a.txt"),
+      path.join(dir, "ln.txt"),
+    ); // symlink → skipped
+
+    const objects = await store.enumerate(scope);
+    expect(objects.map((o) => o.name).sort()).toEqual(["a.txt", "b.txt"]);
+    const b = objects.find((o) => o.name === "b.txt");
+    expect(b?.key).toBe("user@example.com/b.txt");
+    expect(b?.size).toBe(2);
   });
 });
 
-describe("getFileBytesStorage router (per-row dispatch)", () => {
+describe("readRowBytes per-row dispatch", () => {
   let root: string;
   let savedRoot: string;
 
   beforeEach(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), "fbs-router-"));
+    root = await fs.mkdtemp(path.join(os.tmpdir(), "fos-router-"));
     savedRoot = config.fileStorage.filesystemRoot;
-    // point the filesystem singleton at the temp root; provider stays "db"
-    // so this proves get() dispatches per ROW, not by the active provider.
+    // point the filesystem store at the temp root; provider stays "db" so this
+    // proves readRowBytes dispatches per ROW, not by the active provider.
     config.fileStorage.filesystemRoot = root;
   });
   afterEach(async () => {
@@ -199,24 +179,24 @@ describe("getFileBytesStorage router (per-row dispatch)", () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  test("a filesystem row reads from disk even while the active provider is db", async () => {
+  test("a filesystem row reads from the store even while the provider is db", async () => {
     expect(config.fileStorage.provider).toBe("db");
-    const stored = await new FilesystemBytesStorage(() => root).put({
-      folder: "user@example.com",
-      filename: "a.txt",
-      data: Buffer.from("from-disk"),
+    const { key } = await new FilesystemObjectStore(() => root).write({
+      scope: userScope("user@example.com"),
+      name: "a.txt",
+      data: Buffer.from("from-store"),
     });
-    const bytes = await getFileBytesStorage().get({
+    const bytes = await readRowBytes({
       id: "1",
       data: null,
       storageProvider: "filesystem",
-      objectKey: stored.objectKey,
+      objectKey: key,
     } as StoredBlobRow);
-    expect(bytes.toString()).toBe("from-disk");
+    expect(bytes.toString()).toBe("from-store");
   });
 
-  test("a db row reads from bytea regardless of disk", async () => {
-    const bytes = await getFileBytesStorage().get({
+  test("a db row reads inline regardless of the store", async () => {
+    const bytes = await readRowBytes({
       id: "2",
       data: Buffer.from("from-bytea"),
       storageProvider: "db",

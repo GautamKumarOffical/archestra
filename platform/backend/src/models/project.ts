@@ -51,23 +51,6 @@ class ProjectModel {
     return row ?? null;
   }
 
-  /** Find a project by its org-unique name — the name is its file-store folder. */
-  static async findByOrgAndName(params: {
-    organizationId: string;
-    name: string;
-  }): Promise<Project | null> {
-    const [row] = await db
-      .select()
-      .from(schema.projectsTable)
-      .where(
-        and(
-          eq(schema.projectsTable.organizationId, params.organizationId),
-          eq(schema.projectsTable.name, params.name),
-        ),
-      );
-    return row ?? null;
-  }
-
   /**
    * Update the owner-editable fields. Only the keys present in `fields` are
    * written, so a caller can change name, description, and/or icon

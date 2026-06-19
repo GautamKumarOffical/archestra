@@ -28,7 +28,7 @@ const artifactColumns = {
 
 /**
  * Row CRUD for persistent user files (`files` table). Bytes live behind the
- * `FileBytesStorage` seam; the orchestration that writes bytes then inserts the
+ * object-store seam; the orchestration that writes bytes then inserts the
  * row (with rollback) lives in `FileStore`, so this model is pure data access.
  */
 class FileModel {

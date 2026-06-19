@@ -11,20 +11,28 @@ import type {
   SandboxArtifactRow,
   SandboxFileListItem,
 } from "@/types";
-import { safeSegment, UnsafePathError } from "./file-path";
+import { UnsafePathError } from "./file-path";
 import {
+  deleteRowBytes,
   FileBytesMissingError,
   FilePathConflictError,
-  getFileBytesStorage,
+  getObjectStore,
+  type OwnerScope,
+  readRowBytes,
 } from "./file-storage";
 import { mimeFromExtension, resolveArtifactMime } from "./mime-sniff";
 
-/** Which files a `search` lists — a single owner folder. */
+/** Which files a `search` lists — a single owner scope. */
 type FileSearchScope =
   | { kind: "personal" }
   | { kind: "project"; projectId: string; projectName: string | null };
 
-/** A file resolved for read: bytes + display metadata. `id` is null for disk-only. */
+/** The owner half of an untracked-object ref (ids only; ACL is checked from it). */
+type RefScope =
+  | { kind: "user"; userId: string }
+  | { kind: "project"; projectId: string };
+
+/** A file resolved for read: bytes + display metadata. `id` is null for untracked. */
 type ResolvedFile = {
   id: string | null;
   filename: string;
@@ -39,17 +47,18 @@ type MyFileResolutionError = {
 
 /**
  * The single entry point for persistent "My Files" access: `put`/`get`/`delete`
- * for bytes, `search` for an owner folder (personal or project), and `list` for a
- * conversation. Under the filesystem provider, `search`/`get`/`delete` also cover
- * files dropped into the folder by hand (no DB row), addressed by an `fd_` ref
- * with folder-derived access. Byte I/O goes through the `FileBytesStorage` seam;
- * rows go through `FileModel`. Consumers call this — never `FileModel` directly.
+ * for bytes, `search` for an owner scope (personal or project), and `list` for a
+ * conversation. When an external object store is configured, `search`/`get`/
+ * `delete` also cover objects placed in it by hand (no DB row), addressed by an
+ * `obj_` ref whose access is derived from its scope. Rows go through `FileModel`;
+ * bytes through the provider-agnostic object-store seam. Consumers call this —
+ * never `FileModel` or a store directly.
  */
 class FileStore {
   /**
    * Persist bytes then insert the row, rolling the bytes back if the insert
    * fails. A duplicate name in scope — from the partial unique index or the
-   * filesystem's exclusive create — surfaces as {@link FileNameExistsError}.
+   * store's exclusive write — surfaces as {@link FileNameExistsError}.
    */
   async put(params: {
     organizationId: string;
@@ -62,21 +71,27 @@ class FileStore {
     sizeBytes: number;
     data: Buffer;
   }): Promise<PersistedFile> {
-    const folder = await this.resolveFolder(params);
-    let stored: Awaited<
-      ReturnType<ReturnType<typeof getFileBytesStorage>["put"]>
-    >;
-    try {
-      stored = await getFileBytesStorage().put({
-        folder,
-        filename: params.filename,
-        data: params.data,
-      });
-    } catch (error) {
-      if (error instanceof FilePathConflictError) {
-        throw new FileNameExistsError(params.filename);
+    const store = getObjectStore();
+    let storageProvider: PersistedFile["storageProvider"] = "db";
+    let objectKey: string | null = null;
+    let dbData: Buffer | null = params.data;
+    if (store) {
+      const scope = await this.resolveScope(params);
+      try {
+        const { key } = await store.write({
+          scope,
+          name: params.filename,
+          data: params.data,
+        });
+        storageProvider = config.fileStorage.provider;
+        objectKey = key;
+        dbData = null;
+      } catch (error) {
+        if (error instanceof FilePathConflictError) {
+          throw new FileNameExistsError(params.filename);
+        }
+        throw error;
       }
-      throw error;
     }
     try {
       return await FileModel.insertRow({
@@ -88,61 +103,60 @@ class FileStore {
         filename: params.filename,
         mimeType: params.mimeType,
         sizeBytes: params.sizeBytes,
-        storageProvider: stored.provider,
-        data: stored.dbData,
-        objectKey: stored.objectKey,
+        storageProvider,
+        data: dbData,
+        objectKey,
       });
     } catch (error) {
-      await getFileBytesStorage()
-        .delete(stored)
-        .catch(() => {});
+      await deleteRowBytes({ provider: storageProvider, objectKey }).catch(
+        () => {},
+      );
       throw error;
     }
   }
 
   /**
    * Fetch a file the caller may access plus its bytes. `ref` is a UUID (a row) or
-   * an `fd_` disk ref (a hand-dropped file, access derived from its folder).
-   * Returns null for "not found" AND "not yours" alike (so 404s can't probe);
-   * throws {@link FileBytesMissingError} when the bytes are gone.
+   * an `obj_` ref (an untracked object, access derived from its scope). Returns
+   * null for "not found" AND "not yours" alike; throws
+   * {@link FileBytesMissingError} when the bytes are gone.
    */
   async get(params: {
     ref: string;
     organizationId: string;
     userId: string;
   }): Promise<ResolvedFile | null> {
-    const disk = parseDiskRef(params.ref);
-    if (disk) {
-      if (!(await this.canAccessFolder({ folder: disk.folder, ...params }))) {
-        return null;
-      }
+    const parsed = parseObjectRef(params.ref);
+    if (parsed) {
+      const store = getObjectStore();
+      if (!store) return null;
+      if (!(await this.canAccessScope(parsed.scope, params))) return null;
       let data: Buffer;
       try {
-        data = await getFileBytesStorage().getByPath(disk.relPath);
+        data = await store.read(parsed.key);
       } catch (error) {
-        // a symlink escaping the root reads as "not found", not a 500 — the
-        // blocked path must be indistinguishable from an absent file.
+        // a path escaping the root reads as "not found", not a 500.
         if (error instanceof UnsafePathError) return null;
         throw error;
       }
+      const name = keyName(parsed.key);
       return {
         id: null,
-        filename: disk.filename,
+        filename: name,
         mimeType: resolveArtifactMime({
           buffer: data,
-          claimed: mimeFromExtension(disk.filename),
+          claimed: mimeFromExtension(name),
         }),
         data,
       };
     }
     const file = await this.authorizedFile(params);
     if (!file) return null;
-    const data = await getFileBytesStorage().get(file);
     return {
       id: file.id,
       filename: file.filename,
       mimeType: file.mimeType,
-      data,
+      data: await readRowBytes(file),
     };
   }
 
@@ -152,30 +166,29 @@ class FileStore {
     organizationId: string;
     userId: string;
   }): Promise<boolean> {
-    const disk = parseDiskRef(params.ref);
-    if (disk) {
-      if (!(await this.canAccessFolder({ folder: disk.folder, ...params }))) {
-        return false;
-      }
-      await getFileBytesStorage()
-        .deleteByPath(disk.relPath)
-        .catch(() => {});
+    const parsed = parseObjectRef(params.ref);
+    if (parsed) {
+      const store = getObjectStore();
+      if (!store) return false;
+      if (!(await this.canAccessScope(parsed.scope, params))) return false;
+      await store.remove(parsed.key).catch(() => {});
       return true;
     }
     const file = await this.authorizedFile(params);
     if (!file) return false;
     await FileModel.deleteById(file.id);
-    await getFileBytesStorage()
-      .delete({ provider: file.storageProvider, objectKey: file.objectKey })
-      .catch(() => {});
+    await deleteRowBytes({
+      provider: file.storageProvider,
+      objectKey: file.objectKey,
+    }).catch(() => {});
     return true;
   }
 
   /**
    * Delete the stored bytes of every file in a project. Deleting the project row
-   * cascade-deletes the `files` rows, but externally-stored bytes (filesystem)
-   * live outside Postgres, so the caller must purge them around the delete. db
-   * rows are a no-op (their bytes die with the row). Best-effort per file.
+   * cascade-deletes the `files` rows, but external bytes live outside Postgres,
+   * so the caller must purge them around the delete. Inline (`db`) rows are a
+   * no-op. Best-effort per file.
    */
   async purgeProjectBytes(params: {
     organizationId: string;
@@ -184,17 +197,18 @@ class FileStore {
     const rows = await FileModel.listByProject(params);
     await Promise.all(
       rows.map((row) =>
-        getFileBytesStorage()
-          .delete({ provider: row.storageProvider, objectKey: row.objectKey })
-          .catch(() => {}),
+        deleteRowBytes({
+          provider: row.storageProvider,
+          objectKey: row.objectKey,
+        }).catch(() => {}),
       ),
     );
   }
 
   /**
-   * List one owner folder (personal or project), optionally filtered by name.
-   * Under the filesystem provider the DB rows are merged with files present on
-   * disk but not in the table (hand-dropped), deduped by object key.
+   * List one owner scope (personal or project), optionally filtered by name.
+   * When an object store is configured, DB rows are merged with objects present
+   * in the store but not in the table (placed by hand), deduped by key.
    */
   async search(params: {
     organizationId: string;
@@ -220,21 +234,24 @@ class FileStore {
       .filter((r) => !query || r.filename.toLowerCase().includes(query))
       .map((r) => toListItem(r, projectName));
 
-    const folder = await this.overlayFolder(scope, params.userId);
-    if (folder) {
+    const store = getObjectStore();
+    const ownerScope = store
+      ? await this.toOwnerScope(scope, params.userId)
+      : null;
+    if (store && ownerScope) {
+      const refScope = toRefScope(scope, params.userId);
       const known = new Set<string>();
       for (const r of rows) if (r.objectKey) known.add(r.objectKey);
-      for (const entry of await getFileBytesStorage().listDiskEntries(folder)) {
-        if (known.has(entry.relPath)) continue;
-        const filename = entry.relPath.split("/")[1] ?? entry.relPath;
-        if (query && !filename.toLowerCase().includes(query)) continue;
+      for (const obj of await store.enumerate(ownerScope)) {
+        if (known.has(obj.key)) continue;
+        if (query && !obj.name.toLowerCase().includes(query)) continue;
         items.push({
           id: null,
-          downloadRef: encodeDiskRef(entry.relPath),
-          filename,
-          mimeType: mimeFromExtension(filename),
-          sizeBytes: entry.sizeBytes,
-          createdAt: entry.mtime,
+          downloadRef: encodeObjectRef(refScope, obj.key),
+          filename: obj.name,
+          mimeType: mimeFromExtension(obj.name),
+          sizeBytes: obj.size,
+          createdAt: obj.modifiedAt,
           downloadable: true,
           projectId,
           projectName,
@@ -282,8 +299,8 @@ class FileStore {
   /**
    * Resolve a `my_file` upload source (by row id, or by `filename` within the
    * chat's flat scope) to its bytes. A duplicated filename is reported as
-   * ambiguous rather than picking one silently. Under the filesystem provider a
-   * hand-dropped file (no row) is matched by filename too.
+   * ambiguous rather than picking one silently. With an object store, a
+   * hand-placed object (no row) is matched by filename too.
    */
   async resolveMyFileSource(params: {
     organizationId: string;
@@ -325,8 +342,7 @@ class FileStore {
       if (!file) return { error: "not_found" };
       return this.readBytes(file);
     }
-    // no row — a hand-dropped file may still satisfy it (filesystem provider).
-    return this.resolveDiskFileByName({
+    return this.resolveUntrackedByName({
       userId: params.userId,
       filename,
       scope,
@@ -335,36 +351,24 @@ class FileStore {
 
   // === internal ===
 
-  /** Owner folder for the disk overlay of a search scope; null when unavailable. */
-  private async overlayFolder(
-    scope: FileSearchScope,
-    userId: string,
-  ): Promise<string | null> {
-    if (config.fileStorage.provider !== "filesystem") return null;
-    if (scope.kind === "project") return scope.projectName;
-    return UserModel.getEmailById(userId);
-  }
-
-  /** Disk-only by filename within the upload scope; not_found when none. */
-  private async resolveDiskFileByName(params: {
+  /** An untracked object matched by filename within the upload scope. */
+  private async resolveUntrackedByName(params: {
     userId: string;
     filename: string;
     scope: { projectId: string } | null;
   }): Promise<ResolvedMyFile | MyFileResolutionError> {
-    if (config.fileStorage.provider !== "filesystem") {
-      return { error: "not_found" };
-    }
-    const folder = params.scope
-      ? (await ProjectModel.findById(params.scope.projectId))?.name
-      : await UserModel.getEmailById(params.userId);
-    if (!folder) return { error: "not_found" };
-    const entries = await getFileBytesStorage().listDiskEntries(folder);
-    const match = entries.find(
-      (e) => (e.relPath.split("/")[1] ?? "") === params.filename,
+    const store = getObjectStore();
+    if (!store) return { error: "not_found" };
+    const ownerScope: OwnerScope | null = params.scope
+      ? await this.projectScope(params.scope.projectId)
+      : await this.userScope(params.userId);
+    if (!ownerScope) return { error: "not_found" };
+    const match = (await store.enumerate(ownerScope)).find(
+      (o) => o.name === params.filename,
     );
     if (!match) return { error: "not_found" };
     try {
-      const data = await getFileBytesStorage().getByPath(match.relPath);
+      const data = await store.read(match.key);
       return {
         data,
         mimeType: resolveArtifactMime({
@@ -376,27 +380,25 @@ class FileStore {
     } catch (error) {
       if (error instanceof FileBytesMissingError)
         return { error: "missing_bytes" };
+      if (error instanceof UnsafePathError) return { error: "not_found" };
       throw error;
     }
   }
 
-  /** Can the caller reach an owner folder? Their own `<email>`, or a project they access. */
-  private async canAccessFolder(params: {
-    folder: string;
-    organizationId: string;
-    userId: string;
-  }): Promise<boolean> {
-    const email = await UserModel.getEmailById(params.userId);
-    if (email && safeFolderName(email) === params.folder) return true;
-    const project = await ProjectModel.findByOrgAndName({
-      organizationId: params.organizationId,
-      name: params.folder,
-    });
-    if (!project) return false;
+  /** Can the caller reach an untracked object's owner scope? */
+  private async canAccessScope(
+    scope: RefScope,
+    caller: { organizationId: string; userId: string },
+  ): Promise<boolean> {
+    if (scope.kind === "user") return scope.userId === caller.userId;
+    const project = await ProjectModel.findById(scope.projectId);
+    if (!project || project.organizationId !== caller.organizationId) {
+      return false;
+    }
     return ProjectShareModel.userCanAccessProject({
       project,
-      userId: params.userId,
-      organizationId: params.organizationId,
+      userId: caller.userId,
+      organizationId: caller.organizationId,
     });
   }
 
@@ -427,25 +429,44 @@ class FileStore {
     return file.userId === params.userId ? file : null;
   }
 
-  /** The owner folder a new file's bytes go under; "" under the db provider. */
-  private async resolveFolder(params: {
-    organizationId: string;
+  /** The owner scope a new file's bytes go under (only resolved for a store). */
+  private async resolveScope(params: {
     userId: string;
     projectId: string | null;
-  }): Promise<string> {
-    if (config.fileStorage.provider !== "filesystem") return "";
+  }): Promise<OwnerScope> {
     if (params.projectId) {
-      const project = await ProjectModel.findById(params.projectId);
-      if (!project) {
+      const scope = await this.projectScope(params.projectId);
+      if (!scope) {
         throw new Error(`project ${params.projectId} not found for file write`);
       }
-      return project.name;
+      return scope;
     }
-    const email = await UserModel.getEmailById(params.userId);
-    if (!email) {
-      throw new Error(`user ${params.userId} has no email for file write`);
-    }
-    return email;
+    const scope = await this.userScope(params.userId);
+    if (!scope) throw new Error(`user ${params.userId} has no email`);
+    return scope;
+  }
+
+  private async toOwnerScope(
+    scope: FileSearchScope,
+    userId: string,
+  ): Promise<OwnerScope | null> {
+    return scope.kind === "project"
+      ? {
+          kind: "project",
+          projectId: scope.projectId,
+          label: scope.projectName ?? "",
+        }
+      : this.userScope(userId);
+  }
+
+  private async projectScope(projectId: string): Promise<OwnerScope | null> {
+    const project = await ProjectModel.findById(projectId);
+    return project ? { kind: "project", projectId, label: project.name } : null;
+  }
+
+  private async userScope(userId: string): Promise<OwnerScope | null> {
+    const email = await UserModel.getEmailById(userId);
+    return email ? { kind: "user", userId, label: email } : null;
   }
 
   private async readBytes(
@@ -453,7 +474,7 @@ class FileStore {
   ): Promise<ResolvedMyFile | MyFileResolutionError> {
     try {
       return {
-        data: await getFileBytesStorage().get(file),
+        data: await readRowBytes(file),
         mimeType: file.mimeType,
         originalName: file.filename,
       };
@@ -469,7 +490,7 @@ export const fileStore = new FileStore();
 
 // === internal ===
 
-const DISK_REF_PREFIX = "fd_";
+const OBJECT_REF_PREFIX = "obj_";
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -490,46 +511,54 @@ function toListItem(
   };
 }
 
-/** Opaque download handle for a disk-only file: `fd_` + base64url of its rel path. */
-function encodeDiskRef(relPath: string): string {
-  return DISK_REF_PREFIX + Buffer.from(relPath, "utf8").toString("base64url");
+function toRefScope(scope: FileSearchScope, userId: string): RefScope {
+  return scope.kind === "project"
+    ? { kind: "project", projectId: scope.projectId }
+    : { kind: "user", userId };
+}
+
+/** Opaque download handle for an untracked object: `obj_` + base64url({scope,key}). */
+function encodeObjectRef(scope: RefScope, key: string): string {
+  return (
+    OBJECT_REF_PREFIX +
+    Buffer.from(JSON.stringify({ s: scope, k: key }), "utf8").toString(
+      "base64url",
+    )
+  );
 }
 
 /**
- * Decode + validate a disk ref into its `<folder>/<filename>` parts (top-level
- * only, each a safe segment). Returns null for a non-disk ref or anything that
- * fails validation — callers treat null as "not a disk ref".
+ * Decode + validate an object ref into its owner scope and opaque key. Returns
+ * null for a non-`obj_` ref or any malformed payload; the key itself is validated
+ * by the store on read. Callers treat null as "not an object ref".
  */
-function parseDiskRef(
-  ref: string,
-): { folder: string; filename: string; relPath: string } | null {
-  if (!ref.startsWith(DISK_REF_PREFIX)) return null;
-  let decoded: string;
+function parseObjectRef(ref: string): { scope: RefScope; key: string } | null {
+  if (!ref.startsWith(OBJECT_REF_PREFIX)) return null;
+  let decoded: unknown;
   try {
-    decoded = Buffer.from(
-      ref.slice(DISK_REF_PREFIX.length),
-      "base64url",
-    ).toString("utf8");
+    decoded = JSON.parse(
+      Buffer.from(ref.slice(OBJECT_REF_PREFIX.length), "base64url").toString(
+        "utf8",
+      ),
+    );
   } catch {
     return null;
   }
-  const parts = decoded.split("/");
-  if (parts.length !== 2) return null; // top-level files only
-  try {
-    const folder = safeSegment(parts[0]);
-    const filename = safeSegment(parts[1]);
-    if (folder !== parts[0] || filename !== parts[1]) return null;
-    return { folder, filename, relPath: `${folder}/${filename}` };
-  } catch {
-    return null;
+  if (typeof decoded !== "object" || decoded === null) return null;
+  const { s, k } = decoded as { s?: unknown; k?: unknown };
+  if (typeof k !== "string" || !k) return null;
+  if (typeof s !== "object" || s === null) return null;
+  const scope = s as { kind?: unknown; userId?: unknown; projectId?: unknown };
+  if (scope.kind === "user" && typeof scope.userId === "string") {
+    return { scope: { kind: "user", userId: scope.userId }, key: k };
   }
+  if (scope.kind === "project" && typeof scope.projectId === "string") {
+    return { scope: { kind: "project", projectId: scope.projectId }, key: k };
+  }
+  return null;
 }
 
-/** safeSegment that yields null instead of throwing (for email→folder compare). */
-function safeFolderName(name: string): string | null {
-  try {
-    return safeSegment(name);
-  } catch {
-    return null;
-  }
+/** The basename of an object key (its display filename). */
+function keyName(key: string): string {
+  return key.split("/").pop() ?? key;
 }

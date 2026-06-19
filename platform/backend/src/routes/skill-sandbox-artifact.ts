@@ -13,13 +13,13 @@ import {
 } from "@/types";
 
 /**
- * An artifact handle: a row UUID, or a bounded `fd_` ref for a disk-only file.
- * Bounding the length/charset here keeps a malformed/huge ref from reaching the
- * decoder (the store still validates the decoded path).
+ * An artifact handle: a row UUID, or a bounded `obj_` ref for an untracked
+ * (hand-placed) object. Bounding the length/charset here keeps a malformed/huge
+ * ref from reaching the decoder (the store still validates the decoded key).
  */
 const ARTIFACT_REF = z
   .string()
-  .regex(/^(?:[0-9a-fA-F-]{36}|fd_[A-Za-z0-9_-]{1,512})$/);
+  .regex(/^(?:[0-9a-fA-F-]{36}|obj_[A-Za-z0-9_-]{1,2048})$/);
 
 /**
  * Serves bytes from `skill_sandbox_files` (kind `artifact`) back to the browser so the UI
@@ -48,7 +48,7 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
           "Stream the raw bytes of a skill sandbox artifact. Inline for " +
           "known-safe raster images; download for everything else.",
         tags: ["Skills"],
-        // a row UUID, or an `fd_` ref for a hand-dropped (disk-only) file.
+        // a row UUID, or an `obj_` ref for an untracked (hand-placed) object.
         params: z.object({ artifactId: ARTIFACT_REF }),
         // no `response` schema: this endpoint streams raw bytes, not JSON,
         // so the zod type-provider would reject the Buffer payload. The
@@ -109,8 +109,8 @@ const skillSandboxArtifactRoutes: FastifyPluginAsyncZod = async (fastify) => {
             "Delete a persistent file. Allowed for the file's author, or " +
             "anyone with access to the project owning the file.",
           tags: ["Skills"],
-          // a row UUID, or an `fd_` ref for a hand-dropped (disk-only) file.
-          params: z.object({ artifactId: z.string().min(1) }),
+          // a row UUID, or an `obj_` ref for an untracked (hand-placed) object.
+          params: z.object({ artifactId: ARTIFACT_REF }),
           response: constructResponseSchema(z.object({ ok: z.literal(true) })),
         },
       },

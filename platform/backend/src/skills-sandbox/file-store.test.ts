@@ -586,7 +586,7 @@ describe("fileStore disk overlay (filesystem provider)", () => {
     expect(byName.get("written.txt")?.id).not.toBeNull();
     const dropped = byName.get("dropped.txt");
     expect(dropped?.id).toBeNull();
-    expect(dropped?.downloadRef.startsWith("fd_")).toBe(true);
+    expect(dropped?.downloadRef.startsWith("obj_")).toBe(true);
     // the written file (row + disk) is listed once, not doubled by the overlay
     expect(items.filter((i) => i.filename === "written.txt")).toHaveLength(1);
   });
@@ -668,7 +668,7 @@ describe("fileStore disk overlay (filesystem provider)", () => {
       },
     });
     const found = items.find((i) => i.filename === "shared.txt");
-    expect(found?.downloadRef.startsWith("fd_")).toBe(true);
+    expect(found?.downloadRef.startsWith("obj_")).toBe(true);
     const got = await fileStore.get({
       ref: found?.downloadRef ?? "",
       organizationId: org.id,
@@ -687,40 +687,65 @@ describe("fileStore disk overlay (filesystem provider)", () => {
     ).toBeNull();
   });
 
-  test("crafted/adversarial fd_ refs resolve to null, never an error", async ({
+  test("crafted/adversarial obj_ refs resolve to null, never an error", async ({
     makeUser,
     makeOrganization,
   }) => {
     const org = await makeOrganization();
     const user = await makeUser();
-    const craft = (rel: string) =>
-      `fd_${Buffer.from(rel, "utf8").toString("base64url")}`;
+    // a well-formed ref for THIS user, but with a malicious object key.
+    const craftKey = (key: string) =>
+      `obj_${Buffer.from(JSON.stringify({ s: { kind: "user", userId: user.id }, k: key }), "utf8").toString("base64url")}`;
 
-    for (const rel of [
+    for (const key of [
       "../../etc/passwd", // traversal
       `${user.email}/../../etc/passwd`, // traversal under a real folder
-      "a/b/c.txt", // not top-level (3 segments)
       `${user.email}/.hidden`, // leading-dot segment
-      "x".repeat(900), // oversized, single segment
     ]) {
-      const result = await fileStore.get({
-        ref: craft(rel),
-        organizationId: org.id,
-        userId: user.id,
-      });
-      expect(result).toBeNull();
+      expect(
+        await fileStore.get({
+          ref: craftKey(key),
+          organizationId: org.id,
+          userId: user.id,
+        }),
+      ).toBeNull();
     }
-    // a garbage (non-decodable) fd_ ref is also just "not found"
+    // malformed refs are just "not found": bad base64, bad json, bad shape.
+    for (const ref of [
+      "obj_!!!notbase64!!!",
+      `obj_${Buffer.from("not json", "utf8").toString("base64url")}`,
+      `obj_${Buffer.from(JSON.stringify({ s: { kind: "nope" }, k: "x" }), "utf8").toString("base64url")}`,
+    ]) {
+      expect(
+        await fileStore.get({ ref, organizationId: org.id, userId: user.id }),
+      ).toBeNull();
+    }
+  });
+
+  test("an obj_ ref for another user's scope is denied", async ({
+    makeUser,
+    makeOrganization,
+  }) => {
+    const org = await makeOrganization();
+    const owner = await makeUser();
+    await drop(owner.email, "private.txt", "secret");
+    const [item] = await fileStore.search({
+      organizationId: org.id,
+      userId: owner.id,
+      scope: { kind: "personal" },
+    });
+    const stranger = await makeUser({ email: "ref-stranger@test.com" });
+    // the stranger replays the owner's real ref — scope ACL must deny it.
     expect(
       await fileStore.get({
-        ref: "fd_!!!notbase64!!!",
+        ref: item.downloadRef,
         organizationId: org.id,
-        userId: user.id,
+        userId: stranger.id,
       }),
     ).toBeNull();
   });
 
-  test("a symlinked disk entry reads as not-found (no 500)", async ({
+  test("a symlinked object reads as not-found (no 500)", async ({
     makeUser,
     makeOrganization,
   }) => {
@@ -735,15 +760,15 @@ describe("fileStore disk overlay (filesystem provider)", () => {
       path.join(folderDir, "ln.txt"),
     );
     try {
-      // not surfaced by search (symlinks are skipped)
+      // symlinks aren't surfaced by search
       const listed = await fileStore.search({
         organizationId: org.id,
         userId: user.id,
         scope: { kind: "personal" },
       });
       expect(listed.find((i) => i.filename === "ln.txt")).toBeUndefined();
-      // and a crafted ref to it reads as null, not a thrown error
-      const ref = `fd_${Buffer.from(`${user.email}/ln.txt`, "utf8").toString("base64url")}`;
+      // a crafted ref to it reads as null, not a thrown error
+      const ref = `obj_${Buffer.from(JSON.stringify({ s: { kind: "user", userId: user.id }, k: `${user.email}/ln.txt` }), "utf8").toString("base64url")}`;
       expect(
         await fileStore.get({ ref, organizationId: org.id, userId: user.id }),
       ).toBeNull();

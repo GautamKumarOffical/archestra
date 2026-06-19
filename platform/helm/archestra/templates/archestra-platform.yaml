@@ -34,14 +34,11 @@ Validation: Ensure diagnostics storage supports concurrent pod mounts
 {{/*
 Validation: Ensure filesystem file storage supports concurrent pod mounts
 */}}
-{{- $usesChartManagedFileStorageClaim := and (eq .Values.archestra.fileStorage.provider "filesystem") .Values.archestra.fileStorage.filesystem.persistence.enabled (not .Values.archestra.fileStorage.filesystem.persistence.existingClaim) }}
-{{- $fileStorageAccessModes := .Values.archestra.fileStorage.filesystem.persistence.accessModes | default (list) }}
+{{- $usesChartManagedFileStorageClaim := and (eq .Values.archestra.fileStorage.provider "filesystem") (not .Values.archestra.fileStorage.filesystem.existingClaim) }}
+{{- $fileStorageAccessModes := .Values.archestra.fileStorage.filesystem.accessModes | default (list) }}
 {{- $supportsConcurrentFileStorageMounts := has "ReadWriteMany" $fileStorageAccessModes }}
 {{- if and $usesChartManagedFileStorageClaim (not $supportsConcurrentFileStorageMounts) (or (gt $totalDiagnosticsPods 1) $rolloutCanOverlapDiagnosticsPods) }}
-{{- fail "Configuration error: archestra.fileStorage.provider=filesystem with a chart-managed claim requires ReadWriteMany access when more than one file-storage-writing pod can run concurrently. Use archestra.fileStorage.filesystem.persistence.accessModes=[ReadWriteMany] with a compatible storage class, or run a single replica (and no surge/worker) for filesystem storage." }}
-{{- end }}
-{{- if and (eq .Values.archestra.fileStorage.provider "filesystem") (not .Values.archestra.fileStorage.filesystem.persistence.enabled) (not .Values.archestra.fileStorage.filesystem.persistence.existingClaim) }}
-{{- fail "Configuration error: archestra.fileStorage.provider=filesystem requires a volume. Set archestra.fileStorage.filesystem.persistence.enabled=true to provision a PVC, or provide archestra.fileStorage.filesystem.persistence.existingClaim." }}
+{{- fail "Configuration error: archestra.fileStorage.provider=filesystem with a chart-managed claim requires ReadWriteMany access when more than one file-storage-writing pod can run concurrently. Use archestra.fileStorage.filesystem.accessModes=[ReadWriteMany] with a compatible storage class, or run a single replica (and no surge/worker) for filesystem storage." }}
 {{- end }}
 ---
 apiVersion: v1

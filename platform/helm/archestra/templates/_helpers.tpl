@@ -281,7 +281,7 @@ Diagnostics PVC claim name
 File storage PVC claim name
 */}}
 {{- define "archestra-platform.fileStorageClaimName" -}}
-{{- default (printf "%s-file-storage" (include "archestra-platform.fullname" .)) .Values.archestra.fileStorage.filesystem.persistence.existingClaim -}}
+{{- default (printf "%s-file-storage" (include "archestra-platform.fullname" .)) .Values.archestra.fileStorage.filesystem.existingClaim -}}
 {{- end }}
 
 {{/*

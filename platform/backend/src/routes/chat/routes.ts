@@ -6,6 +6,7 @@ import {
   CONTEXT_WINDOW_BREAKDOWN_EVENT,
   type ContextWindowBreakdown,
   isModelSelectionComplete,
+  ResourceVisibilityScopeSchema,
   RouteId,
   type SupportedProvider,
   TimeInMs,
@@ -17,16 +18,13 @@ import {
   generateId,
   generateText,
   hasToolCall,
-  type ModelMessage,
   NoSuchToolError,
   stepCountIs,
-  type streamText,
   type UIMessage,
   type UIMessageChunk,
 } from "ai";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { z } from "zod";
-import { MAX_AGENT_STEPS, runAgentStream } from "@/agents/agent-run-stream";
 import { archestraMcpBranding } from "@/archestra-mcp-server";
 import { hasAnyAgentTypeAdminPermission, userHasPermission } from "@/auth";
 import { CacheKey, cacheManager } from "@/cache-manager";
@@ -56,6 +54,7 @@ import {
   toCollectedRuns,
 } from "@/hooks/hook-run-parts";
 import { extractAndIngestDocuments } from "@/knowledge-base";
+import { fileUploadManager } from "@/knowledge-base/file-upload/file-upload-manager";
 import logger from "@/logging";
 import {
   ActiveChatRunModel,
@@ -138,14 +137,25 @@ import {
   normalizeChatMessagesForPersistence,
 } from "./normalization/normalize-chat-messages";
 import { buildModelMessages } from "./prepare-model-messages";
+import {
+  type ChatStreamTextConfig,
+  streamTextWithRecovery,
+} from "./stream-probe";
 import { repairHarmonyToolName } from "./tool-call-repair";
 import { createToolUiStartTransform } from "./tool-ui-stream";
 
-// The chat route always builds a `messages` (not `prompt`) config, so the
-// `runAgentStream` config is narrowed to require it.
-type ChatStreamTextConfig = Parameters<typeof streamText>[0] & {
-  messages: ModelMessage[];
-};
+const PromoteChatAttachmentResultSchema = z.object({
+  filename: z.string(),
+  status: z.enum([
+    "created",
+    "duplicate",
+    "unsupported",
+    "too_large",
+    "extraction_failed",
+    "failed",
+  ]),
+  fileId: z.string().optional(),
+});
 
 function getCorrelationLogFields(traceContext: {
   sessionId?: string;
@@ -267,13 +277,6 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
 
       // Flag to prevent duplicate message persistence if both onError and onFinish fire
       let messagesPersisted = false;
-      const claimMessagesPersisted = (): boolean => {
-        if (messagesPersisted || !conversationId) {
-          return false;
-        }
-        messagesPersisted = true;
-        return true;
-      };
 
       // Handle broken pipe gracefully when the client navigates away
       // The stream continues running but writing to a closed response should not crash
@@ -531,7 +534,7 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
 
             // Render-loop diagnostics from owned MCP App renders ride the last
             // user message's metadata; inject them (delimited, framed as
-            // untrusted) so the model can fix the app via edit_app. No-op
+            // untrusted) so the model can fix the app via update_app. No-op
             // when absent or when the apps feature is off.
             const messagesForLLM =
               await injectAppDiagnostics(messagesWithSkill);
@@ -602,7 +605,10 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
                 // Persist messages on stream-level errors (e.g. errors thrown
                 // in execute before writer.merge() is reached). Without this,
                 // user messages are lost on refresh after an error.
-                const shouldPersist = claimMessagesPersisted();
+                const shouldPersist = !messagesPersisted && !!conversationId;
+                if (shouldPersist) {
+                  messagesPersisted = true;
+                }
                 (async () => {
                   if (shouldPersist) {
                     try {
@@ -786,9 +792,9 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
                   );
                 }
 
-                // Flipped once runAgentStream returns the committed result. The
-                // probe drains discarded retry attempts before this, so their
-                // onStepFinish callbacks must not emit usage events.
+                // Flipped once streamTextWithRecovery returns the committed
+                // result. The probe drains discarded retry attempts before this,
+                // so their onStepFinish callbacks must not emit usage events.
                 let hasCommittedResult = false;
 
                 const streamTextConfig: ChatStreamTextConfig = {
@@ -912,28 +918,27 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
                   };
                 }
 
-                const { result } = await runAgentStream({
+                const result = await streamTextWithRecovery({
                   config: streamTextConfig,
-                  recovery: {
-                    logContext: { conversationId },
-                    onEmptyResponseExhausted: async () => {
-                      // Persist before the throw — nothing has merged yet, so the
-                      // stream onError/onFinish won't fire to do it.
-                      if (claimMessagesPersisted()) {
-                        try {
-                          await persistNewMessages(
-                            conversationId,
-                            messages,
-                            "onExecuteError",
-                          );
-                        } catch (persistError) {
-                          logger.error(
-                            { persistError, conversationId },
-                            "Failed to persist messages during empty-response error",
-                          );
-                        }
+                  conversationId,
+                  onEmptyResponseExhausted: async () => {
+                    // Persist before the throw — nothing has merged yet, so the
+                    // stream onError/onFinish won't fire to do it.
+                    if (!messagesPersisted && conversationId) {
+                      messagesPersisted = true;
+                      try {
+                        await persistNewMessages(
+                          conversationId,
+                          messages,
+                          "onExecuteError",
+                        );
+                      } catch (persistError) {
+                        logger.error(
+                          { persistError, conversationId },
+                          "Failed to persist messages during empty-response error",
+                        );
                       }
-                    },
+                    }
                   },
                 });
                 // The committed result's steps finish after this point; allow
@@ -1016,7 +1021,11 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
                       error instanceof Error ? error.message : String(error);
                     // Claim persistence before the async work below starts,
                     // otherwise onFinish can race and also persist (duplicates).
-                    const shouldPersist = claimMessagesPersisted();
+                    const shouldPersist =
+                      !messagesPersisted && !!conversationId;
+                    if (shouldPersist) {
+                      messagesPersisted = true;
+                    }
 
                     (async () => {
                       logger.error(
@@ -1503,7 +1512,7 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
       schema: {
         operationId: RouteId.GetChatConversationFiles,
         description:
-          "List files for a conversation: this chat's own outputs, user attachments, and the pre-existing files the agent actually touched in this chat (metadata only).",
+          "List files for a conversation: download_file outputs, user attachments, and the persistent files the agent can reach from this chat (metadata only).",
         tags: ["Chat"],
         params: z.object({ id: UuidIdSchema }),
         response: constructResponseSchema(ConversationFilesResponseSchema),
@@ -1591,6 +1600,56 @@ const chatRoutes: FastifyPluginAsyncZod = async (fastify) => {
       });
       reply.raw.end(attachment.fileData);
       return reply;
+    },
+  );
+
+  fastify.post(
+    "/api/chat/attachments/:id/promote-to-knowledge-file",
+    {
+      schema: {
+        operationId: RouteId.PromoteChatAttachmentToKnowledgeFile,
+        description:
+          "Promote a conversation attachment into a reusable Knowledge File",
+        tags: ["Chat"],
+        params: z.object({ id: UuidIdSchema }),
+        body: z.object({
+          visibility: ResourceVisibilityScopeSchema.default("personal"),
+          teamIds: z.array(z.string()).default([]),
+          agentIds: z.array(z.string()).default([]),
+        }),
+        response: constructResponseSchema(PromoteChatAttachmentResultSchema),
+      },
+    },
+    async ({ params: { id }, body, user, organizationId }, reply) => {
+      const attachment = await ConversationAttachmentModel.findByIdWithData(id);
+      if (!attachment) {
+        throw new ApiError(404, "Attachment not found");
+      }
+      if (attachment.organizationId !== organizationId) {
+        throw new ApiError(404, "Attachment not found");
+      }
+
+      const conversation = await findReadableConversationById({
+        conversationId: attachment.conversationId,
+        userId: user.id,
+        organizationId,
+      });
+      if (!conversation) {
+        throw new ApiError(404, "Attachment not found");
+      }
+
+      const result = await fileUploadManager.uploadKnowledgeFile({
+        organizationId,
+        userId: user.id,
+        name: attachment.originalName,
+        mimeType: attachment.mimeType,
+        contentBuffer: attachment.fileData,
+        visibility: body.visibility,
+        teamIds: body.teamIds,
+        agentIds: body.agentIds,
+      });
+
+      return reply.send(result);
     },
   );
 
@@ -2662,7 +2721,7 @@ export function extractFirstMessages(messages: unknown[]): ExtractedMessages {
 
 export function buildChatStopConditions() {
   return [
-    stepCountIs(MAX_AGENT_STEPS),
+    stepCountIs(500),
     hasToolCall(getChatStopToolNames().swapAgentToolName),
     hasToolCall(getChatStopToolNames().swapToDefaultAgentToolName),
   ];

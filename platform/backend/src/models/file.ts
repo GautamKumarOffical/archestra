@@ -1,10 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import db, { schema } from "@/database";
-import type {
-  PersistedFile,
-  SandboxArtifactRow,
-  SkillSandboxFileStorageProvider,
-} from "@/types";
+import { getFileBytesStorage } from "@/skills-sandbox/file-storage";
+import type { PersistedFile, SandboxArtifactRow } from "@/types";
 import { normalizeByteaField } from "@/utils/normalize-bytea";
 
 type PersistedFileMeta = {
@@ -27,38 +25,38 @@ const artifactColumns = {
 } as const;
 
 /**
- * Row CRUD for persistent user files (`files` table). Bytes live behind the
- * object-store seam; the orchestration that writes bytes then inserts the
- * row (with rollback) lives in `FileStore`, so this model is pure data access.
+ * Persistent user files (`files` table). A file is owned by its author
+ * (`user_id`) unless `project_id` is set, in which case it belongs to the
+ * project. Bytes go through the `FileBytesStorage` interface (Postgres-only
+ * today).
  */
 class FileModel {
-  /**
-   * Insert one row whose bytes have already been persisted by `FileStore`. A
-   * duplicate filename in the owner scope (the partial unique indexes) surfaces
-   * as {@link FileNameExistsError}.
-   */
-  static async insertRow(params: {
+  static async create(params: {
     organizationId: string;
     /** Author — whoever produced the file. */
     userId: string;
     /** Owning project; null = the author's own file. */
     projectId: string | null;
     conversationId: string | null;
-    /** Producing sandbox — provenance only. */
+    /** Producing sandbox — provenance only; omit when none (save_result). */
     sandboxId?: string | null;
     filename: string;
     mimeType: string;
     sizeBytes: number;
-    storageProvider: SkillSandboxFileStorageProvider;
-    /** Bytes when storageProvider = 'db'; null when objectKey is set. */
-    data: Buffer | null;
-    objectKey: string | null;
+    data: Buffer;
   }): Promise<PersistedFile> {
+    const fileId = randomUUID();
+    const stored = await getFileBytesStorage().put({
+      fileId,
+      filename: params.filename,
+      data: params.data,
+    });
     let row: PersistedFile | undefined;
     try {
       [row] = await db
         .insert(schema.filesTable)
         .values({
+          id: fileId,
           organizationId: params.organizationId,
           userId: params.userId,
           projectId: params.projectId,
@@ -67,54 +65,24 @@ class FileModel {
           filename: params.filename,
           mimeType: params.mimeType,
           sizeBytes: params.sizeBytes,
-          data: params.data,
-          storageProvider: params.storageProvider,
-          objectKey: params.objectKey,
+          data: stored.dbData,
+          storageProvider: stored.provider,
+          objectKey: stored.objectKey,
         })
         .returning();
     } catch (error) {
-      if (isUniqueViolation(error)) {
-        throw new FileNameExistsError(params.filename);
-      }
+      await getFileBytesStorage()
+        .delete(stored)
+        .catch(() => {});
       throw error;
     }
-    if (!row) throw new Error("failed to insert file");
+    if (!row) {
+      await getFileBytesStorage()
+        .delete(stored)
+        .catch(() => {});
+      throw new Error("failed to insert file");
+    }
     return normalizeByteaField(row, "data");
-  }
-
-  /**
-   * Swap a file's storage pointer + content metadata in place (edit_file),
-   * keeping the same id and filename. Byte I/O is the caller's job
-   * ({@link FileStore.update} writes the new bytes and purges the old); this is
-   * the row write only. Org-scoped as defense-in-depth. Returns null if the row
-   * no longer exists.
-   */
-  static async updateContent(params: {
-    id: string;
-    organizationId: string;
-    storageProvider: PersistedFile["storageProvider"];
-    objectKey: string | null;
-    data: Buffer | null;
-    mimeType: string;
-    sizeBytes: number;
-  }): Promise<PersistedFile | null> {
-    const [row] = await db
-      .update(schema.filesTable)
-      .set({
-        data: params.data,
-        storageProvider: params.storageProvider,
-        objectKey: params.objectKey,
-        mimeType: params.mimeType,
-        sizeBytes: params.sizeBytes,
-      })
-      .where(
-        and(
-          eq(schema.filesTable.id, params.id),
-          eq(schema.filesTable.organizationId, params.organizationId),
-        ),
-      )
-      .returning();
-    return row ? normalizeByteaField(row, "data") : null;
   }
 
   static async findById(id: string): Promise<PersistedFile | null> {
@@ -226,21 +194,3 @@ class FileModel {
 }
 
 export default FileModel;
-
-/** A file with this name already exists in the owner scope (user or project). */
-export class FileNameExistsError extends Error {
-  constructor(filename: string) {
-    super(`a file named "${filename}" already exists`);
-    this.name = "FileNameExistsError";
-  }
-}
-
-// === internal ===
-
-/** Postgres unique_violation, as surfaced by the pg and PGlite drivers. */
-function isUniqueViolation(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const code = (error as { code?: string }).code;
-  const cause = (error as { cause?: { code?: string } }).cause;
-  return code === "23505" || cause?.code === "23505";
-}

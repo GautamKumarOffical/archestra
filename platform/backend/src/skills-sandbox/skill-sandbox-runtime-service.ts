@@ -3,6 +3,7 @@ import config from "@/config";
 import logger from "@/logging";
 import {
   ConversationAttachmentModel,
+  FileModel,
   SkillInvalidFilePathError,
   SkillSandboxFileModel,
   SkillSandboxModel,
@@ -18,8 +19,7 @@ import { assertMountedSkillsReadable } from "@/skills/assert-mounted-skills-read
 import type { SkillSandbox } from "@/types";
 import { asSandboxId, type SandboxId } from "@/types";
 import { shellQuote } from "@/utils/shell-quote";
-import { readRowBytes, storageFilename } from "./file-storage";
-import { fileStore } from "./file-store";
+import { getFileBytesStorage, storageFilename } from "./file-storage";
 import { resolveArtifactMime } from "./mime-sniff";
 import {
   SKILL_SANDBOX_ATTACHMENTS_DIR,
@@ -94,7 +94,7 @@ class SkillSandboxRuntimeService {
 
   async runCommand(params: RunCommandParams): Promise<CommandResult> {
     this.ensureEnabled();
-    validateCommand(params.command, params.cwd ?? null);
+    validateCommand(params.command);
     const timeoutSeconds = this.resolveTimeout(params.timeoutSeconds);
 
     return this.runWithSandbox(params.sandboxId, async (sandbox) => {
@@ -164,37 +164,22 @@ class SkillSandboxRuntimeService {
           timeoutSeconds,
         });
       } catch (dbError) {
-        // never surface the raw driver error: it embeds the full INSERT SQL and
-        // every parameter (command text + stdout) and is unparseable to the
-        // model. Keep the detail in the log; hand the agent an actionable line.
-        logger.error(
-          { err: dbError, sandboxId: params.sandboxId },
-          "[SkillSandbox] failed to persist command result",
-        );
         throw new SkillSandboxError(
-          "The command ran but its output could not be saved due to an internal storage error. Try running it again; redirect large or binary output to a file and fetch it with download_file.",
+          `failed to persist command result: ${dbError instanceof Error ? dbError.message : String(dbError)}`,
         );
       }
-
-      // appendCommand strips NUL bytes that Postgres `text` columns reject, so
-      // binary piped to stdout no longer crashes the insert. Return the
-      // persisted values (what was actually stored) and flag when stripping
-      // changed the output, so the model can be told its text is incomplete.
-      const binaryStripped =
-        row.stdout !== executed.stdout || row.stderr !== executed.stderr;
 
       return {
         commandId: row.id,
         sandboxId: params.sandboxId,
         command: params.command,
         cwd: params.cwd ?? null,
-        stdout: row.stdout,
-        stderr: row.stderr,
+        stdout: executed.stdout,
+        stderr: executed.stderr,
         exitCode: executed.exitCode,
         durationMs: executed.durationMs,
         timedOut: executed.timedOut,
         truncated: executed.truncated,
-        binaryStripped,
         stagingNotices,
       };
     });
@@ -239,9 +224,9 @@ class SkillSandboxRuntimeService {
         buffer: data,
         claimed: params.mimeType,
       });
-      let row: Awaited<ReturnType<typeof fileStore.put>>;
+      let row: Awaited<ReturnType<typeof FileModel.create>>;
       try {
-        row = await fileStore.put({
+        row = await FileModel.create({
           organizationId: sandbox.organizationId,
           userId: sandbox.userId,
           projectId: params.projectId ?? null,
@@ -253,12 +238,8 @@ class SkillSandboxRuntimeService {
           data,
         });
       } catch (dbError) {
-        logger.error(
-          { err: dbError, sandboxId: params.sandboxId },
-          "[SkillSandbox] failed to persist artifact",
-        );
         throw new SkillSandboxError(
-          "The file could not be saved due to an internal storage error. Try the operation again.",
+          `failed to persist artifact: ${dbError instanceof Error ? dbError.message : String(dbError)}`,
         );
       }
 
@@ -323,12 +304,8 @@ class SkillSandboxRuntimeService {
           origin: params.origin ?? null,
         });
       } catch (dbError) {
-        logger.error(
-          { err: dbError, sandboxId: params.sandboxId },
-          "[SkillSandbox] failed to persist upload",
-        );
         throw new SkillSandboxError(
-          "The uploaded file could not be saved due to an internal storage error. Try the upload again.",
+          `failed to persist upload: ${dbError instanceof Error ? dbError.message : String(dbError)}`,
         );
       }
       // null means the ON CONFLICT index fired and the insert was a no-op.
@@ -412,12 +389,8 @@ class SkillSandboxRuntimeService {
           installCommands,
         });
       } catch (dbError) {
-        logger.error(
-          { err: dbError, sandboxId: params.sandboxId },
-          "[SkillSandbox] failed to mount skill",
-        );
         throw new SkillSandboxError(
-          "The skill could not be mounted due to an internal storage error. Try loading the skill again.",
+          `failed to mount skill: ${dbError instanceof Error ? dbError.message : String(dbError)}`,
         );
       }
       // already mounted: ON CONFLICT made the insert a no-op.
@@ -557,6 +530,7 @@ class SkillSandboxRuntimeService {
     replayEntries: ReplayEntry[];
   }> {
     const log = await SkillSandboxReplayEventModel.listBySandbox(sandbox.id);
+    const storage = getFileBytesStorage();
     // uniform, ordered replay: every command (including per-skill
     // requirements-install steps), every uploaded file, and every skill mount
     // lives in one sequenced log. interleaving is preserved so each step
@@ -587,7 +561,7 @@ class SkillSandboxRuntimeService {
               file: {
                 path: entry.upload.path,
                 encoding: "base64",
-                content: (await readRowBytes(entry.upload)).toString("base64"),
+                content: (await storage.get(entry.upload)).toString("base64"),
               },
             };
           case "skill_mount":
@@ -750,16 +724,9 @@ function shouldRecordOnFailure(error: unknown): boolean {
   return error.code === "ARCHESTRA_INTERNAL";
 }
 
-function validateCommand(command: string, cwd: string | null): void {
+function validateCommand(command: string): void {
   if (!command.trim()) {
     throw new SkillSandboxError("command must be a non-empty string");
-  }
-  // Reject NUL in the inputs up front: a `text` column can't store it, and
-  // silently stripping it would replay a different command than ran. stdout/
-  // stderr are stripped instead (they legitimately carry binary) — see
-  // SkillSandboxReplayEventModel.appendCommand.
-  if (command.includes("\0") || cwd?.includes("\0")) {
-    throw new SkillSandboxError("command and cwd must not contain NUL bytes");
   }
   if (
     Buffer.byteLength(command, "utf8") > SKILL_SANDBOX_LIMITS.maxCommandBytes

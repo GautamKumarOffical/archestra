@@ -1,11 +1,7 @@
-import * as fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import config from "@/config";
 import { FileModel, SkillSandboxModel } from "@/models";
 import type { FastifyInstanceWithZod } from "@/server";
 import { createFastifyInstance } from "@/server";
-import { fileStore } from "@/skills-sandbox/file-store";
 import { afterEach, beforeEach, describe, expect, test } from "@/test";
 import type { User } from "@/types";
 
@@ -37,7 +33,7 @@ async function seedArtifact(params: {
   projectId?: string | null;
 }) {
   const path = params.path ?? "/sandbox/skills/example/out.png";
-  return await fileStore.put({
+  return await FileModel.create({
     organizationId: params.organizationId,
     userId: params.userId,
     projectId: params.projectId ?? null,
@@ -76,41 +72,6 @@ describe("GET /api/skill-sandbox/artifacts/:artifactId", () => {
     await app.close();
   });
 
-  test("serves an untracked (obj_) artifact whose ref exceeds Fastify's default path-length limit", async () => {
-    // obj_ refs encode base64url(JSON{scope,key}), which runs well past Fastify's
-    // default maxParamLength of 100; without raising it the route never matches
-    // and the request 403s (unmatched route → auth-hook "deny by default").
-    const savedProvider = config.fileStorage.provider;
-    const savedRoot = config.fileStorage.filesystemRoot;
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "artifact-objref-"));
-    config.fileStorage.provider = "filesystem";
-    config.fileStorage.filesystemRoot = root;
-    try {
-      const dir = path.join(root, user.email);
-      await fs.mkdir(dir, { recursive: true });
-      await fs.writeFile(path.join(dir, "untracked-note.md"), "# hi");
-
-      const [item] = await fileStore.search({
-        organizationId,
-        userId: user.id,
-        scope: { kind: "personal" },
-      });
-      expect(item.downloadRef.startsWith("obj_")).toBe(true);
-      expect(item.downloadRef.length).toBeGreaterThan(100);
-
-      const response = await app.inject({
-        method: "GET",
-        url: `/api/skill-sandbox/artifacts/${item.downloadRef}`,
-      });
-      expect(response.statusCode).toBe(200);
-      expect(response.rawPayload.toString()).toBe("# hi");
-    } finally {
-      config.fileStorage.provider = savedProvider;
-      config.fileStorage.filesystemRoot = savedRoot;
-      await fs.rm(root, { recursive: true, force: true });
-    }
-  });
-
   test("serves inline-safe images with inline disposition and security headers", async () => {
     const sandbox = await seedSandbox({
       organizationId,
@@ -136,62 +97,8 @@ describe("GET /api/skill-sandbox/artifacts/:artifactId", () => {
     expect(response.headers["content-security-policy"]).toBe(
       "default-src 'none'; sandbox",
     );
-    expect(response.headers["cache-control"]).toBe("private, no-cache");
-    expect(response.headers.etag).toBeTruthy();
+    expect(response.headers["cache-control"]).toBe("private, max-age=300");
     expect(response.rawPayload).toEqual(PNG_FAKE);
-  });
-
-  test("revalidates with a content ETag so an edited file never previews stale", async () => {
-    // The preview panel and the download button hit this same URL; with a
-    // time-based cache an in-place edit (same row id) made the preview serve
-    // pre-edit bytes while the download showed the new ones. A content ETag +
-    // no-cache keeps them in lockstep.
-    const sandbox = await seedSandbox({ organizationId, userId: user.id });
-    const artifact = await seedArtifact({
-      sandboxId: sandbox.id,
-      userId: user.id,
-      organizationId,
-      mimeType: "text/plain",
-      data: Buffer.from("one joke"),
-      path: "/sandbox/skills/example/jokes.txt",
-    });
-
-    const first = await app.inject({
-      method: "GET",
-      url: `/api/skill-sandbox/artifacts/${artifact.id}`,
-    });
-    expect(first.statusCode).toBe(200);
-    expect(first.headers["cache-control"]).toBe("private, no-cache");
-    const etag = first.headers.etag as string;
-    expect(etag).toBeTruthy();
-
-    // unchanged file → conditional GET revalidates to 304 (no stale body, no
-    // needless re-transfer).
-    const revalidated = await app.inject({
-      method: "GET",
-      url: `/api/skill-sandbox/artifacts/${artifact.id}`,
-      headers: { "if-none-match": etag },
-    });
-    expect(revalidated.statusCode).toBe(304);
-
-    // edit the bytes in place (edit_file): same id, same URL, new content.
-    await fileStore.update({
-      file: artifact,
-      mimeType: "text/plain",
-      sizeBytes: Buffer.byteLength("two jokes!!"),
-      data: Buffer.from("two jokes!!"),
-    });
-
-    // the browser's conditional GET with the OLD etag now misses → fresh bytes,
-    // matching what a download would return.
-    const afterEdit = await app.inject({
-      method: "GET",
-      url: `/api/skill-sandbox/artifacts/${artifact.id}`,
-      headers: { "if-none-match": etag },
-    });
-    expect(afterEdit.statusCode).toBe(200);
-    expect(afterEdit.body).toBe("two jokes!!");
-    expect(afterEdit.headers.etag).not.toBe(etag);
   });
 
   test("serves SVG as attachment + octet-stream (never inline as HTML)", async () => {
@@ -725,12 +632,14 @@ describe("DELETE /api/skill-sandbox/artifacts/:artifactId", () => {
       projectId: project.id,
     });
 
-    // a non-member of the project cannot delete (checked via the store)
-    const { fileStore } = await import("@/skills-sandbox/file-store");
+    // a non-member of the project cannot delete (checked via the service)
+    const { skillSandboxArtifactService } = await import(
+      "@/skills-sandbox/skill-sandbox-artifact-service"
+    );
     const stranger = await makeUser({ email: "delete-stranger@test.com" });
     expect(
-      await fileStore.delete({
-        ref: produced.id,
+      await skillSandboxArtifactService.deleteArtifactForUser({
+        artifactId: produced.id,
         organizationId,
         userId: stranger.id,
       }),

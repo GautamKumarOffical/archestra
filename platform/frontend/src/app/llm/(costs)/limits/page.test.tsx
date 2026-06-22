@@ -226,6 +226,15 @@ vi.mock("@/components/table-row-actions", () => ({
   TableRowActions: () => null,
 }));
 
+vi.mock("@/components/reset-countdown-badge", () => ({
+  ResetCountdownBadge: ({
+    cleanupInterval,
+  }: {
+    lastCleanup: string | null | undefined;
+    cleanupInterval: string;
+  }) => <span data-testid="reset-countdown-badge">{cleanupInterval}</span>,
+}));
+
 vi.mock("@/components/ui/progress", () => ({
   Progress: () => <div />,
 }));
@@ -405,7 +414,9 @@ describe("LimitsPage", () => {
 
     const row = screen.getByTestId("data-table-row-limit-1");
     expect(row).toHaveTextContent("Rolling month");
-    expect(row).toHaveTextContent("Resets Feb 15");
+    expect(
+      screen.getByTestId("reset-countdown-badge"),
+    ).toBeInTheDocument();
   });
 
   it("shows the next reset date for calendar monthly limits", () => {
@@ -436,7 +447,9 @@ describe("LimitsPage", () => {
 
     const row = screen.getByTestId("data-table-row-limit-1");
     expect(row).toHaveTextContent("Calendar month");
-    expect(row).toHaveTextContent("Resets Feb 1");
+    expect(
+      screen.getByTestId("reset-countdown-badge"),
+    ).toBeInTheDocument();
   });
 
   it("shows multiple model badges for limits with multiple models", () => {

@@ -48,10 +48,9 @@ export function useDeleteSandboxFile() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    // `ref` is a row UUID or an `fd_` handle for a hand-dropped (disk-only) file.
-    mutationFn: async ({ ref }: { ref: string }) => {
+    mutationFn: async ({ id }: { id: string }) => {
       const { error } = await deleteSkillSandboxArtifact({
-        path: { artifactId: ref },
+        path: { artifactId: id },
       });
       if (error) {
         handleApiError(error);

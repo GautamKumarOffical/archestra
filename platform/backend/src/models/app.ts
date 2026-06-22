@@ -145,7 +145,6 @@ class AppModel {
         version: 1,
         payload: params.payload,
         contentHash: AppVersionModel.computeContentHash(params.payload),
-        spec: app.spec,
       });
       return app;
     };
@@ -168,9 +167,7 @@ class AppModel {
    */
   static async update(params: {
     id: string;
-    patch?: Partial<
-      Pick<App, "name" | "description" | "scope" | "templateId" | "spec">
-    >;
+    patch?: Partial<Pick<App, "name" | "description" | "scope" | "templateId">>;
     version?: VersionPayload;
     teamIds?: string[];
     expectedLatestVersion?: number;
@@ -254,9 +251,6 @@ class AppModel {
             version: nextVersion,
             payload: params.version,
             contentHash,
-            // Snapshot the head spec (already reflects any spec set in this
-            // same update's patch) so the pinned html records what built it.
-            spec: app.spec,
           });
           const [bumped] = await tx
             .update(schema.appsTable)

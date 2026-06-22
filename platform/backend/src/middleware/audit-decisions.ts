@@ -168,10 +168,6 @@ export const AUDIT_DECISIONS = {
     audited: false,
     reason: "join: conversation × tool; chat surface",
   },
-  conversationFileTouchesTable: {
-    audited: false,
-    reason: "join: conversation × file the agent touched; chat Files panel",
-  },
   conversationSharesTable: {
     audited: false,
     reason: "chat share metadata; surfaced via /llm/logs",
@@ -454,6 +450,10 @@ export const AUDIT_DECISIONS = {
     reason: "child of knowledge base; parent audited",
   },
   kbDocumentsTable: {
+    audited: false,
+    reason: "child of knowledge base; parent audited",
+  },
+  kbUploadedFilesTable: {
     audited: false,
     reason: "child of knowledge base; parent audited",
   },

@@ -16,17 +16,16 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { useCreateApp } from "@/lib/app.query";
+import { useAppTemplates, useCreateApp } from "@/lib/app.query";
 
 type CreateFormValues = {
   name: string;
   description: string;
 };
 
-// Create flow: name the app + pick visibility. The backend seeds it from the
-// single starter template (no template choice). Team scope needs team
-// assignment, so the dialog offers personal/org only; re-scoping to a team
-// happens on the detail page.
+// Create flow: pick a starter template (the backend resolves it to the seed
+// HTML) + name the app. Team scope needs team assignment, so the dialog offers
+// personal/org only; re-scoping to a team happens on the detail page.
 export function AppCreateDialog({
   open,
   onOpenChange,
@@ -35,8 +34,10 @@ export function AppCreateDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const router = useRouter();
+  const { data: templates } = useAppTemplates({ enabled: open });
   const createApp = useCreateApp();
 
+  const [templateId, setTemplateId] = useState<string>("blank");
   const [scope, setScope] = useState<ResourceVisibilityScope>("personal");
 
   const form = useForm<CreateFormValues>({
@@ -47,6 +48,7 @@ export function AppCreateDialog({
     const created = await createApp.mutateAsync({
       name: values.name.trim(),
       description: values.description.trim() || undefined,
+      templateId,
       scope,
     });
     if (created) {
@@ -61,7 +63,7 @@ export function AppCreateDialog({
       open={open}
       onOpenChange={onOpenChange}
       title="New app"
-      description="Give your app a name and choose who can see it."
+      description="Start from a template and give your app a name."
       size="medium"
       onSubmit={onSubmit}
       footer={
@@ -73,7 +75,7 @@ export function AppCreateDialog({
           >
             Cancel
           </Button>
-          <Button type="submit" disabled={createApp.isPending}>
+          <Button type="submit" disabled={createApp.isPending || !templates}>
             {createApp.isPending ? "Creating…" : "Create"}
           </Button>
         </>
@@ -96,6 +98,22 @@ export function AppCreateDialog({
             placeholder="What does this app do? (optional)"
             {...form.register("description", { maxLength: 500 })}
           />
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <Label>Template</Label>
+          <Select value={templateId} onValueChange={setTemplateId}>
+            <SelectTrigger>
+              <SelectValue placeholder="Choose a template" />
+            </SelectTrigger>
+            <SelectContent>
+              {(templates ?? []).map((t) => (
+                <SelectItem key={t.id} value={t.id}>
+                  {t.name} — {t.description}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
 
         <div className="flex flex-col gap-1.5">

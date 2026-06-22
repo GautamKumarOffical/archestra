@@ -395,6 +395,7 @@ class McpClient {
       return targetMcpServerIdResult.error;
     }
     const { targetMcpServerId, mcpServerName } = targetMcpServerIdResult;
+    const _targetMcpServer = await McpServerModel.findById(targetMcpServerId);
     const effectiveEnterpriseManagedConfig =
       catalogItem.enterpriseManagedConfig ?? null;
     if (
@@ -840,9 +841,8 @@ class McpClient {
           const catalogDisplayName = tool.catalogName || tool.catalogId;
           // Credentials exist but failed → "expired/invalid" message with manage link
           if (targetMcpServerId) {
-            const [targetServer] = await McpServerModel.findByIdsBasic([
-              targetMcpServerId,
-            ]);
+            const targetServer =
+              await McpServerModel.findById(targetMcpServerId);
             if (
               targetServer?.ownerId &&
               !targetServer.teamId &&
@@ -1335,13 +1335,7 @@ class McpClient {
       }
     | { error: CommonToolResult }
   > {
-    // Resolving secrets only needs the base server row (id + secretId).
-    // findById() additionally performs a 4-table join and a per-server
-    // mcp_server_user lookup, which turns into an N+1 when several tool calls
-    // in the same turn target the same server. Use the lightweight lookup.
-    const [mcpServer] = await McpServerModel.findByIdsBasic([
-      targetMcpServerId,
-    ]);
+    const mcpServer = await McpServerModel.findById(targetMcpServerId);
     if (!mcpServer) {
       return {
         error: await this.createErrorResult(
@@ -1373,10 +1367,9 @@ class McpClient {
     return result;
   }
 
-  private async fetchSecretsForLoadedMcpServer(mcpServer: {
-    id: string;
-    secretId: string | null;
-  }): Promise<{
+  private async fetchSecretsForLoadedMcpServer(
+    mcpServer: NonNullable<Awaited<ReturnType<typeof McpServerModel.findById>>>,
+  ): Promise<{
     secrets: Record<string, unknown>;
     secretId?: string;
     serverState: CachedServerState;
@@ -1441,10 +1434,7 @@ class McpClient {
           ),
         };
       }
-      // Only the display name is needed here, so avoid the heavier findById().
-      const [mcpServer] = await McpServerModel.findByIdsBasic([
-        tool.mcpServerId,
-      ]);
+      const mcpServer = await McpServerModel.findById(tool.mcpServerId);
       logger.info(
         {
           toolName: toolCall.name,
@@ -1464,9 +1454,9 @@ class McpClient {
     if (tool.credentialResolutionMode === "enterprise_managed") {
       const explicitTargetMcpServerId = tool.mcpServerId;
       if (explicitTargetMcpServerId) {
-        const [mcpServer] = await McpServerModel.findByIdsBasic([
+        const mcpServer = await McpServerModel.findById(
           explicitTargetMcpServerId,
-        ]);
+        );
         return {
           targetMcpServerId: explicitTargetMcpServerId,
           mcpServerName: mcpServer?.name || fallbackName,
@@ -3428,9 +3418,9 @@ class McpClient {
     );
   }
 
-  private toCachedServerState(mcpServer: {
-    secretId: string | null;
-  }): CachedServerState {
+  private toCachedServerState(
+    mcpServer: NonNullable<Awaited<ReturnType<typeof McpServerModel.findById>>>,
+  ): CachedServerState {
     return {
       secretId: mcpServer.secretId ?? null,
       credentialFingerprint: null,

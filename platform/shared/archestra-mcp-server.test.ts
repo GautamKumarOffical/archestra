@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, test } from "vitest";
 import { AGENT_TOOL_PREFIX, isAgentTool } from "./agents";
 import {
+  ARCHESTRA_TOOL_SHORT_NAMES,
   getArchestraMcpServerName,
   getArchestraToolFullName,
   getArchestraToolPrefix,
@@ -11,9 +12,20 @@ import {
 } from "./archestra-mcp-server";
 
 describe("archestra MCP tool names", () => {
-  test("builds a fully-qualified Archestra tool name with literal typing", () => {
+  test("contains the shared special tool short names", () => {
+    expect(ARCHESTRA_TOOL_SHORT_NAMES).toContain("create_agent");
+    expect(ARCHESTRA_TOOL_SHORT_NAMES).toContain("swap_agent");
+    expect(ARCHESTRA_TOOL_SHORT_NAMES).toContain("artifact_write");
+  });
+
+  test("builds a fully-qualified Archestra tool name", () => {
+    expect(getArchestraToolFullName("create_agent")).toBe(
+      TOOL_CREATE_AGENT_FULL_NAME,
+    );
+  });
+
+  test("preserves literal full-name typing", () => {
     const fullName = getArchestraToolFullName("create_agent");
-    expect(fullName).toBe(TOOL_CREATE_AGENT_FULL_NAME);
     expectTypeOf(fullName).toEqualTypeOf<typeof TOOL_CREATE_AGENT_FULL_NAME>();
   });
 
@@ -78,7 +90,8 @@ describe("archestra MCP tool names", () => {
       "run_command",
       "download_file",
       "upload_file",
-      "scaffold_app",
+      "create_app",
+      "update_app",
       "edit_app",
       "read_app",
       "render_app",

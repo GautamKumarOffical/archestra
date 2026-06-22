@@ -296,12 +296,12 @@ function ProjectFilesSidebar({
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const items: FileListItem[] = (files ?? [])
-    .filter((f) => f.downloadable)
+    .filter((f) => f.id !== null)
     .map((f) => ({
-      id: f.downloadRef,
+      id: f.id as string,
       name: f.filename,
       mimeType: f.mimeType,
-      contentUrl: sandboxArtifactUrl(f.downloadRef),
+      contentUrl: sandboxArtifactUrl(f.id as string),
     }));
   const selected = items.find((i) => i.id === selectedId) ?? null;
 

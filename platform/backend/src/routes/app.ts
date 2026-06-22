@@ -6,11 +6,7 @@ import {
 } from "@archestra/shared";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { z } from "zod";
-import {
-  DEFAULT_APP_TEMPLATE_ID,
-  getAppTemplates,
-  resolveCreateAppHtml,
-} from "@/app-templates";
+import { getAppTemplates, resolveCreateAppHtml } from "@/app-templates";
 import config from "@/config";
 import logger from "@/logging";
 import {
@@ -20,6 +16,7 @@ import {
   AppTeamModel,
   AppToolModel,
   AppVersionModel,
+  TeamModel,
 } from "@/models";
 import type { VersionPayload } from "@/models/app-version";
 import {
@@ -29,7 +26,6 @@ import {
 import {
   assertCallerMayModifyApp,
   callerIsAppAdmin,
-  resolveOrgTeamIds,
 } from "@/services/apps/app-authorization";
 import { buildValidatedVersionPayload } from "@/services/apps/app-ui-policy";
 import {
@@ -48,8 +44,9 @@ import {
   UuidIdSchema,
 } from "@/types";
 
-// REST bodies extend the shared create/update schemas with team assignments,
-// which only the REST surface needs for team-scoped apps.
+// REST bodies extend the shared create/update schemas (kept in sync with the
+// create_app/update_app MCP tools) with team assignments, which only the REST
+// surface needs for team-scoped apps.
 const CreateAppBodySchema = CreateAppSchema.extend({
   teamIds: z.array(UuidIdSchema).optional(),
 });
@@ -154,8 +151,9 @@ const appRoutes: FastifyPluginAsyncZod = async (fastify) => {
         authorId: user.id,
         resourceTeamIds: teamIds,
       });
-      const { html, seededFromTemplate } = resolveCreateAppHtml({
+      const { html } = resolveCreateAppHtml({
         html: body.html,
+        templateId: body.templateId,
       });
       const { payload, warnings } = await buildValidatedVersionPayload({
         html,
@@ -168,7 +166,7 @@ const appRoutes: FastifyPluginAsyncZod = async (fastify) => {
           scope,
           name: body.name,
           description: body.description ?? null,
-          templateId: seededFromTemplate ? DEFAULT_APP_TEMPLATE_ID : null,
+          templateId: body.templateId ?? null,
         },
         payload,
         teamIds,
@@ -219,7 +217,7 @@ const appRoutes: FastifyPluginAsyncZod = async (fastify) => {
     },
     async ({ params: { appId }, body, user, organizationId }, reply) => {
       // Permissions live in the version envelope, so they can only change
-      // alongside new html (no silent no-op).
+      // alongside new html (mirrors the update_app MCP tool — no silent no-op).
       if (body.html === undefined && body.uiPermissions !== undefined) {
         throw new ApiError(
           400,
@@ -579,6 +577,26 @@ const appRoutes: FastifyPluginAsyncZod = async (fastify) => {
  * a cross-org team id can never become an access principal for an app. Throws
  * `ApiError(400)` on an unknown/foreign team. Returns the deduped list.
  */
+async function resolveOrgTeamIds(
+  teamIds: string[] | undefined,
+  organizationId: string,
+): Promise<string[]> {
+  const unique = [...new Set(teamIds ?? [])];
+  if (unique.length === 0) return [];
+  const teams = await TeamModel.findByIds(unique);
+  const inOrg = new Set(
+    teams.filter((t) => t.organizationId === organizationId).map((t) => t.id),
+  );
+  const invalid = unique.filter((id) => !inOrg.has(id));
+  if (invalid.length > 0) {
+    throw new ApiError(
+      400,
+      `Unknown team(s) for this organization: ${invalid.join(", ")}`,
+    );
+  }
+  return unique;
+}
+
 /** Load an app the caller may view, or throw 404 (no existence leak). */
 async function loadViewableApp(params: {
   appId: string;

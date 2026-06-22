@@ -17,7 +17,6 @@ use crate::chat_stream::{ChatRecordKind, ChatRunResult, ChatStreamRecord, apply_
 use crate::client::{AgentCreate, EvalClient, FilePart};
 use crate::config::types::{EnvConfig, Stage, Task, ToolExposureMode};
 use crate::config::{Lane, load_envs, load_lanes};
-use crate::interactions::extract_effective_prompts;
 use crate::lifecycle::Instance;
 use crate::mcp_lock;
 use crate::mcp_server::{BenchmarkMcp, Submission};
@@ -510,14 +509,6 @@ async fn setup_shared_env(
         return Err(e.to_string());
     }
 
-    let team_id = match client.create_team("bench").await {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = instance.shutdown().await;
-            return Err(e.to_string());
-        }
-    };
-
     for sref in &env.skills {
         if let Err(e) = seed_skill_ref(
             &client,
@@ -545,7 +536,7 @@ async fn setup_shared_env(
                 return Err(e.to_string());
             }
         };
-        match setup_lane_agent(&client, env, lane, &mcp, &team_id).await {
+        match setup_lane_agent(&client, env, lane, &mcp).await {
             Ok((agent_id, submit_tool)) => setups.push((lane.clone(), agent_id, submit_tool, mcp)),
             Err(e) => {
                 mcp.stop().await;
@@ -642,14 +633,6 @@ async fn run_isolated_lane(
         return infra_results_for_lane(&env, &tasks, &lane, &ctx, &progress, &e.to_string());
     }
 
-    let team_id = match client.create_team("bench").await {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = instance.shutdown().await;
-            return infra_results_for_lane(&env, &tasks, &lane, &ctx, &progress, &e.to_string());
-        }
-    };
-
     for sref in &env.skills {
         if let Err(e) = seed_skill_ref(
             &client,
@@ -674,7 +657,7 @@ async fn run_isolated_lane(
         }
     };
 
-    let (agent_id, submit_tool) = match setup_lane_agent(&client, &env, &lane, &mcp, &team_id).await {
+    let (agent_id, submit_tool) = match setup_lane_agent(&client, &env, &lane, &mcp).await {
         Ok(s) => s,
         Err(e) => {
             mcp.stop().await;
@@ -849,14 +832,12 @@ async fn setup_lane_agent(
     env: &EnvConfig,
     lane: &Lane,
     mcp: &BenchmarkMcp,
-    team_id: &str,
 ) -> Result<(String, String), RunError> {
     let agent_id = ensure_agent(
         client,
         &format!("{}-{}", env.agent_name, lane.slug()),
         &env.agent_system_prompt,
         env.platform.tool_exposure_mode,
-        team_id,
     )
     .await?;
     let submit_tool =
@@ -869,7 +850,6 @@ async fn ensure_agent(
     name: &str,
     system_prompt: &str,
     tool_exposure_mode: ToolExposureMode,
-    team_id: &str,
 ) -> Result<String, RunError> {
     let existing = client.list_agents(Some(name), Some("org")).await?;
     // Reuse by name is intra-run idempotency only: each run boots a fresh per-run database that
@@ -892,7 +872,6 @@ async fn ensure_agent(
             agent_type: "agent".to_string(),
             system_prompt: (!system_prompt.trim().is_empty()).then(|| system_prompt.to_string()),
             tool_exposure_mode,
-            teams: vec![team_id.to_string()],
         })
         .await?;
     Ok(created
@@ -1217,51 +1196,6 @@ async fn run_one(
     }
 }
 
-/// Recover the effective prompt(s) the model received from the platform's persisted provider requests
-/// and record them in the trajectory. Observability enrichment: every failure is surfaced as a
-/// loud `effective_prompt_error` event plus a warn log, but never propagated — a capture problem must
-/// not fail an otherwise-complete rollout.
-async fn capture_effective_prompts(
-    client: &EvalClient,
-    conversation_id: &str,
-    turn_count: usize,
-    artifacts: &RunArtifacts,
-) {
-    let interactions = match client.fetch_session_interactions(conversation_id).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            let msg = format!("failed to fetch interactions: {e}");
-            warn!("{msg}");
-            artifacts.append_error("effective_prompt_error", &msg).await;
-            return;
-        }
-    };
-
-    if turn_count > 0 && interactions.is_empty() {
-        let msg = "no interactions found despite the conversation taking turns".to_string();
-        warn!("{msg}");
-        artifacts.append_error("effective_prompt_error", &msg).await;
-        return;
-    }
-
-    let outcome = extract_effective_prompts(&interactions);
-    for prompt in &outcome.prompts {
-        match serde_json::to_value(prompt) {
-            Ok(value) => artifacts.append("effective_prompt", value).await,
-            Err(e) => {
-                warn!("failed to serialize effective prompt: {e}");
-                artifacts
-                    .append_error("effective_prompt_error", &e.to_string())
-                    .await;
-            }
-        }
-    }
-    for error in &outcome.errors {
-        warn!("effective-prompt anomaly: {error}");
-        artifacts.append_error("effective_prompt_error", error).await;
-    }
-}
-
 async fn grade_rollout(
     client: EvalClient,
     bench_mcp: BenchmarkMcp,
@@ -1292,8 +1226,7 @@ async fn grade_rollout(
     let conversation_id = conversation
         .get("id")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| RunError::Config("create_conversation returned no `id`".to_string()))?
+        .unwrap_or("")
         .to_string();
     metadata["conversation_id"] = serde_json::Value::String(conversation_id.clone());
     artifacts
@@ -1334,7 +1267,7 @@ async fn grade_rollout(
         if index == final_stage {
             bench_mcp.allow_submission(rollout_key).await;
         }
-        stage_error = drive_stage_with_retry(
+        stage_error = drive_stage(
             &client,
             &conversation_id,
             stage,
@@ -1371,7 +1304,7 @@ async fn grade_rollout(
             text: SUBMIT_NUDGE.to_string(),
             files: Vec::new(),
         };
-        stage_error = drive_stage_with_retry(
+        stage_error = drive_stage(
             &client,
             &conversation_id,
             &nudge,
@@ -1383,8 +1316,6 @@ async fn grade_rollout(
         )
         .await?;
     }
-
-    capture_effective_prompts(&client, &conversation_id, run.turn_count, artifacts).await;
 
     metadata["finish_reason"] =
         serde_json::to_value(&run.finish_reason).unwrap_or(serde_json::Value::Null);
@@ -1551,96 +1482,6 @@ async fn grade_rollout(
     }
 }
 
-/// Drive a stage, retrying it once when the backend reports a retryable error
-/// (e.g. an incomplete tool call). Such a failure on a single turn would
-/// otherwise end the whole rollout; one clean re-attempt recovers the common
-/// transient cases. Parse/idle errors are not backend-classified and are never
-/// retried.
-///
-/// The retry must look exactly like the first attempt, never an accumulation of
-/// it: (1) prior history is fetched once and reused, so the retry does not pick
-/// up the failed attempt's own just-persisted user turn; (2) the user turn id is
-/// fixed, so a re-sent turn is deduped backend-side instead of duplicated; and
-/// (3) `run` is snapshotted and restored before retrying, so the failed
-/// attempt's partial text / tool calls / turn count / tokens never leak into the
-/// rollout metrics.
-async fn drive_stage_with_retry(
-    client: &EvalClient,
-    conversation_id: &str,
-    stage: &crate::config::types::Stage,
-    task: &Task,
-    run: &mut ChatRunResult,
-    artifacts: &RunArtifacts,
-    runtime: &HashMap<String, String>,
-    expect_prior_history: bool,
-) -> Result<Option<String>, RunError> {
-    // Resend prior turns so the agent keeps task context across stages and submit-nudges; the
-    // platform builds LLM context from the request body only. The first turn has no history yet;
-    // a later turn that fetches an empty history means the prior turn failed to persist, so fail
-    // the rollout loudly rather than silently run the agent on contextless history.
-    let prior_messages = if expect_prior_history {
-        let messages = client.get_conversation_messages(conversation_id).await?;
-        if messages.is_empty() {
-            return Ok(Some(
-                "conversation history empty on a follow-up turn; the prior turn likely failed to \
-                 persist — refusing to continue on contextless history"
-                    .to_string(),
-            ));
-        }
-        messages
-    } else {
-        Vec::new()
-    };
-    let turn_id = uuid::Uuid::new_v4().to_string();
-
-    let snapshot = run.clone();
-    let first = drive_stage(
-        client,
-        conversation_id,
-        stage,
-        task,
-        run,
-        artifacts,
-        runtime,
-        &prior_messages,
-        &turn_id,
-    )
-    .await?;
-    let Some(error) = first else {
-        return Ok(None);
-    };
-    if !stage_error_is_retryable(&error) {
-        return Ok(Some(error));
-    }
-    artifacts
-        .append("stage_retry", serde_json::json!({ "error": error }))
-        .await;
-    *run = snapshot;
-    drive_stage(
-        client,
-        conversation_id,
-        stage,
-        task,
-        run,
-        artifacts,
-        runtime,
-        &prior_messages,
-        &turn_id,
-    )
-    .await
-}
-
-/// True when a stage-error string is the backend's JSON error payload carrying
-/// `isRetryable: true`. A combined or non-JSON error (parse error, idle
-/// timeout, or a stream error merged with one) does not parse and is treated as
-/// non-retryable — only a clean backend classification triggers a re-attempt.
-fn stage_error_is_retryable(error: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(error)
-        .ok()
-        .and_then(|v| v.get("isRetryable").and_then(|r| r.as_bool()))
-        .unwrap_or(false)
-}
-
 async fn drive_stage(
     client: &EvalClient,
     conversation_id: &str,
@@ -1649,8 +1490,7 @@ async fn drive_stage(
     run: &mut ChatRunResult,
     artifacts: &RunArtifacts,
     runtime: &HashMap<String, String>,
-    prior_messages: &[serde_json::Value],
-    turn_id: &str,
+    expect_prior_history: bool,
 ) -> Result<Option<String>, RunError> {
     let files: Vec<FilePart> = stage
         .files
@@ -1673,8 +1513,25 @@ async fn drive_stage(
     let mut coalescer = StreamCoalescer::new(artifacts);
     run.stage_tokens = None;
 
+    // Resend prior turns so the agent keeps task context across stages and submit-nudges; the
+    // platform builds LLM context from the request body only. The first turn has no history yet;
+    // a later turn that fetches an empty history means the prior turn failed to persist, so fail
+    // the rollout loudly rather than silently run the agent on contextless history.
+    let prior_messages = if expect_prior_history {
+        let messages = client.get_conversation_messages(conversation_id).await?;
+        if messages.is_empty() {
+            return Ok(Some(
+                "conversation history empty on a follow-up turn; the prior turn likely failed to \
+                 persist — refusing to continue on contextless history"
+                    .to_string(),
+            ));
+        }
+        messages
+    } else {
+        Vec::new()
+    };
     let mut stream = client
-        .stream_chat_records(conversation_id, prior_messages, &text, &files, turn_id)
+        .stream_chat_records(conversation_id, &prior_messages, &text, &files)
         .await?;
     loop {
         let record = match timeout(STREAM_IDLE_TIMEOUT, stream.next()).await {
@@ -2425,26 +2282,6 @@ async fn write_report(report: &str, out: Option<&Path>) -> Result<(), RunError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_stage_error_is_retryable() {
-        // Backend error JSON with the flag set → retry.
-        assert!(stage_error_is_retryable(
-            r#"{"code":"incomplete_tool_call","message":"...","isRetryable":true}"#
-        ));
-        // Flag explicitly false → no retry.
-        assert!(!stage_error_is_retryable(
-            r#"{"code":"authentication","isRetryable":false}"#
-        ));
-        // Non-JSON (idle timeout / parse error) → no retry.
-        assert!(!stage_error_is_retryable("chat stream idle for 120s"));
-        // Stream error merged with a parse error is no longer valid JSON → no retry.
-        assert!(!stage_error_is_retryable(
-            r#"{"isRetryable":true}; malformed chat stream data"#
-        ));
-        // Missing flag → no retry.
-        assert!(!stage_error_is_retryable(r#"{"code":"unknown"}"#));
-    }
 
     #[test]
     fn test_rollout_token() {

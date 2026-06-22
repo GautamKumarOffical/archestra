@@ -28,6 +28,7 @@ import {
 import { LlmModelPicker } from "@/components/llm-model-picker";
 import { LlmModelSearchableSelect } from "@/components/llm-model-select";
 import { LoadingSpinner, LoadingWrapper } from "@/components/loading";
+import { ResetCountdownBadge } from "@/components/reset-countdown-badge";
 import { WithPermissions } from "@/components/roles/with-permissions";
 import { TableRowActions } from "@/components/table-row-actions";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -488,21 +489,21 @@ export default function LimitsPage() {
       {
         accessorKey: "cleanupInterval",
         header: "Cleanup",
-        size: 140,
-        minSize: 120,
+        size: 160,
+        minSize: 130,
         cell: ({ row }) => {
           const cleanupInterval =
             (row.original.cleanupInterval as LimitCleanupInterval | null) ??
             DEFAULT_LIMIT_CLEANUP_INTERVAL;
           return (
-            <div className="space-y-0.5">
-              <div>{CLEANUP_INTERVAL_LABELS[cleanupInterval]}</div>
-              <div className="text-xs text-muted-foreground">
-                {formatNextLimitReset(
-                  row.original.lastCleanup,
-                  cleanupInterval,
-                )}
-              </div>
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-muted-foreground">
+                {CLEANUP_INTERVAL_LABELS[cleanupInterval]}
+              </span>
+              <ResetCountdownBadge
+                lastCleanup={row.original.lastCleanup}
+                cleanupInterval={cleanupInterval}
+              />
             </div>
           );
         },
@@ -515,21 +516,47 @@ export default function LimitsPage() {
         cell: ({ row }) => {
           const usage = getUsageStatus(row.original);
           return (
-            <div className="w-[180px]">
-              <Progress
-                value={Math.min(usage.percentage, 100)}
-                className={
-                  usage.status === "danger"
-                    ? "bg-red-100"
-                    : usage.status === "warning"
-                      ? "bg-orange-100"
-                      : undefined
-                }
-              />
-              <p className="mt-1 text-left text-xs text-muted-foreground">
-                {`${formatCurrencyWhole(usage.actualUsage)} / ${formatCurrencyWhole(usage.actualLimit)} (${usage.percentage.toFixed(1)}%)`}
-              </p>
-            </div>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <div className="w-[180px]">
+                  <Progress
+                    value={Math.min(usage.percentage, 100)}
+                    className={
+                      usage.status === "danger"
+                        ? "bg-red-100"
+                        : usage.status === "warning"
+                          ? "bg-orange-100"
+                          : undefined
+                    }
+                  />
+                  <p className="mt-1 text-left text-xs text-muted-foreground">
+                    {`${formatCurrencyWhole(usage.actualUsage)} / ${formatCurrencyWhole(usage.actualLimit)} (${usage.percentage.toFixed(1)}%)`}
+                  </p>
+                </div>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-64">
+                <div className="space-y-1 text-xs">
+                  <div>
+                    <span className="text-muted-foreground">Used:</span>{" "}
+                    {formatCurrencyWhole(usage.actualUsage)}
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground">Limit:</span>{" "}
+                    {formatCurrencyWhole(usage.actualLimit)}
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground">Remaining:</span>{" "}
+                    {formatCurrencyWhole(
+                      Math.max(0, usage.actualLimit - usage.actualUsage),
+                    )}
+                  </div>
+                  <div>
+                    <span className="text-muted-foreground">Type:</span>{" "}
+                    Token cost
+                  </div>
+                </div>
+              </TooltipContent>
+            </Tooltip>
           );
         },
       },
@@ -957,109 +984,4 @@ export function getLimitModels(limit: LimitData): string[] {
   return Array.isArray(limit.model)
     ? limit.model.filter((model): model is string => typeof model === "string")
     : [];
-}
-
-function formatNextLimitReset(
-  lastCleanup: LimitData["lastCleanup"],
-  cleanupInterval: LimitCleanupInterval,
-): string {
-  if (isCalendarCleanupInterval(cleanupInterval)) {
-    return formatResetDate(
-      getNextCalendarResetDate(new Date(), cleanupInterval),
-    );
-  }
-
-  if (!lastCleanup) {
-    return "Resets on next check";
-  }
-
-  const nextReset = addCleanupInterval(new Date(lastCleanup), cleanupInterval);
-  if (Number.isNaN(nextReset.getTime())) {
-    return "Reset schedule unavailable";
-  }
-
-  return formatResetDate(nextReset);
-}
-
-function formatResetDate(date: Date): string {
-  return `Resets ${date.toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    year:
-      date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
-  })}`;
-}
-
-function addCleanupInterval(
-  date: Date,
-  cleanupInterval: LimitCleanupInterval,
-): Date {
-  const next = new Date(date);
-  switch (cleanupInterval) {
-    case "1h":
-      next.setHours(next.getHours() + 1);
-      return next;
-    case "12h":
-      next.setHours(next.getHours() + 12);
-      return next;
-    case "24h":
-      next.setDate(next.getDate() + 1);
-      return next;
-    case "1w":
-      next.setDate(next.getDate() + 7);
-      return next;
-    case "1m":
-      next.setMonth(next.getMonth() + 1);
-      return next;
-    case "calendar_day":
-    case "calendar_week_sunday":
-    case "calendar_week_monday":
-    case "calendar_month":
-      return getNextCalendarResetDate(next, cleanupInterval);
-  }
-}
-
-function isCalendarCleanupInterval(
-  cleanupInterval: LimitCleanupInterval,
-): cleanupInterval is Extract<
-  LimitCleanupInterval,
-  | "calendar_day"
-  | "calendar_week_sunday"
-  | "calendar_week_monday"
-  | "calendar_month"
-> {
-  return cleanupInterval.startsWith("calendar_");
-}
-
-function getNextCalendarResetDate(
-  date: Date,
-  cleanupInterval: Extract<
-    LimitCleanupInterval,
-    | "calendar_day"
-    | "calendar_week_sunday"
-    | "calendar_week_monday"
-    | "calendar_month"
-  >,
-): Date {
-  const next = new Date(date);
-  next.setHours(0, 0, 0, 0);
-
-  switch (cleanupInterval) {
-    case "calendar_day":
-      next.setDate(next.getDate() + 1);
-      return next;
-    case "calendar_week_sunday": {
-      const daysUntilSunday = (7 - next.getDay()) % 7 || 7;
-      next.setDate(next.getDate() + daysUntilSunday);
-      return next;
-    }
-    case "calendar_week_monday": {
-      const daysUntilMonday = (8 - next.getDay()) % 7 || 7;
-      next.setDate(next.getDate() + daysUntilMonday);
-      return next;
-    }
-    case "calendar_month":
-      next.setMonth(next.getMonth() + 1, 1);
-      return next;
-  }
 }

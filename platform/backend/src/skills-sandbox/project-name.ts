@@ -1,8 +1,8 @@
 /**
- * Validate a project's display name. Returns an error message, or null when
- * valid. One validator for every entry point (route schema, agent tools). The
- * project's filesystem folder is its derived, immutable slug — not the name —
- * so these stay as conservative name hygiene (no slashes/dots/control chars).
+ * Validate a project name. Returns an error message, or null when valid. One
+ * validator for every entry point (route schema, agent tools), so a name that
+ * passes here is safe to use as a single path-safe segment when a project owns
+ * files.
  */
 export function validateProjectName(raw: string): string | null {
   const name = raw.trim();
